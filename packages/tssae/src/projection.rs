@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 pub use tssae_common::SourceLocation;
 use tssae_common::{GapItem, UnknownReason};
+use tssae_tsrs_boundary::module_dependencies::ModuleDependencyKind;
 use tssae_tsrs_boundary::{
     BoundaryCallProjection, BoundaryChecker, BoundaryDeclarationTarget, BoundaryNode,
     BoundaryProgram, BoundarySemanticFacade, BoundaryTypeSummary, FacadeCallSelect,
@@ -21,6 +22,7 @@ use crate::ir_instances::{
     run_resolve_instances,
 };
 use crate::ir_values::{ValuePropagationResultPayload, run_value_propagation};
+use crate::module_dependencies::{ModuleDependencyRow, run_module_dependencies};
 use crate::observe::{EngineStepDetail, ObserveCollector};
 use crate::serve::{
     BranchCoverageItem, BranchCoverageRequest, FunctionBranchesItem, HandlePayload, RpcErr,
@@ -95,6 +97,12 @@ pub enum QueryStep {
     },
     TypeAtLocation {
         targets: Vec<String>,
+    },
+    ModuleDependencies {
+        #[serde(default)]
+        files: Option<Vec<String>>,
+        #[serde(default)]
+        kinds: Option<Vec<ModuleDependencyKind>>,
     },
     ResolveDeclarations {
         targets: Vec<String>,
@@ -384,6 +392,10 @@ enum StepResult {
     },
     TypeAtLocation {
         items: Vec<TypeItem>,
+    },
+    ModuleDependencies {
+        items: Vec<ModuleDependencyRow>,
+        reused: bool,
     },
     ResolveDeclarations {
         items: Vec<DeclarationRow>,
@@ -796,6 +808,7 @@ fn execute_step(
         other @ (QueryStep::ResolveInstances { .. }
         | QueryStep::ProjectInstances { .. }
         | QueryStep::ResolveImplementations { .. }
+        | QueryStep::ModuleDependencies { .. }
         | QueryStep::CallEffects { .. }
         | QueryStep::InstanceCleanup { .. }) => execute_extended_step(
             snapshot, project_id, program, checker, other, step_start, observer,
@@ -834,6 +847,24 @@ fn execute_extended_step(
                 run_project_instances(snapshot, project_id, &targets, &select.unwrap_or_default())?;
             observer.record_step("projectInstances", step_start, items.len(), Vec::new());
             Ok(StepResult::ProjectInstances { items })
+        }
+        QueryStep::ModuleDependencies { files, kinds } => {
+            let (items, reused) = run_module_dependencies(
+                snapshot,
+                project_id,
+                program,
+                checker,
+                files.as_deref(),
+                kinds.as_deref(),
+            );
+            observer.record_step_with_cache(
+                "moduleDependencies",
+                step_start,
+                items.len(),
+                reused,
+                Vec::new(),
+            );
+            Ok(StepResult::ModuleDependencies { items, reused })
         }
         QueryStep::ResolveImplementations { targets } => {
             let items =

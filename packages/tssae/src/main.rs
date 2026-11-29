@@ -4,6 +4,7 @@ mod ir_effects;
 mod ir_impls;
 mod ir_instances;
 mod ir_values;
+mod module_dependencies;
 mod observe;
 mod projection;
 mod serve;

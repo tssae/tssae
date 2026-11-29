@@ -1,0 +1,536 @@
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+use tsrs_ast::{Kind, Node, SourceFile, get_source_file_of_node, is_string_literal_like};
+use tsrs_compiler::Program;
+use tsrs_core::{P, tspath};
+use tsrs_sourcemap::DocumentPosition;
+use tssae_common::{DiagnosticLocation, EvidenceItem, GapItem};
+
+use crate::boundary::{BoundaryChecker, BoundaryNode, BoundaryProgram, BoundarySourceFile};
+use crate::impl_resolution::{
+    FirstPartyResolutionSource, SourceMapCache, classify_first_party_source,
+    is_first_party_workspace_path, package_name_from_manifest, project_reference_source,
+};
+use crate::syntax_view::{
+    is_project_source_file, node_location, relative_to_cwd, resolve_against_cwd, slice_source_text,
+};
+
+#[derive(Clone, Copy, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "kebab-case")]
+// Keep discriminants ordered by the public kind string for source-position ties.
+pub enum ModuleDependencyKind {
+    DynamicImport,
+    Export,
+    Import,
+    ImportEquals,
+    ImportType,
+    ModuleAugmentation,
+    ModuleResolve,
+    ReferencePath,
+    ReferenceTypes,
+    Require,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(
+    tag = "status",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
+pub enum ModuleDependencyResolution {
+    Resolved {
+        target_file: String,
+        in_current_project: bool,
+        package_name: Option<String>,
+        resolution_source: FirstPartyResolutionSource,
+        declaration_file: Option<String>,
+    },
+    External {
+        package_name: Option<String>,
+        declaration_file: Option<String>,
+    },
+    Inconclusive {
+        declaration_file: Option<String>,
+        gaps: Vec<GapItem>,
+    },
+}
+
+#[derive(Clone)]
+pub struct BoundaryModuleDependencyBinding {
+    pub imported_name: Option<String>,
+    pub local_name: String,
+    pub is_type_only: bool,
+    pub syntax: BoundaryNode,
+    pub location: DiagnosticLocation,
+}
+
+#[derive(Clone)]
+pub struct BoundaryModuleDependency {
+    pub kind: ModuleDependencyKind,
+    pub specifier: Option<String>,
+    pub is_type_only: bool,
+    pub location: DiagnosticLocation,
+    pub specifier_location: Option<DiagnosticLocation>,
+    pub syntax: Option<BoundaryNode>,
+    pub bindings: Vec<BoundaryModuleDependencyBinding>,
+    pub resolution: ModuleDependencyResolution,
+    pub evidence: Vec<EvidenceItem>,
+    specifier_node: P<Node>,
+}
+
+impl BoundaryProgram {
+    #[must_use]
+    pub fn module_dependency_file(self, cwd: &str, file: &str) -> Option<BoundarySourceFile> {
+        self.0
+            .get_source_file(&resolve_against_cwd(cwd, file))
+            .filter(|&sf| {
+                is_project_source_file(self.0, sf) && relative_to_cwd(cwd, sf.file_name()) == file
+            })
+            .map(BoundarySourceFile)
+    }
+
+    /// Enumerates only source files owned by this compiler project.
+    #[must_use]
+    pub fn module_dependency_files(
+        self,
+        cwd: &str,
+        files: Option<&[String]>,
+    ) -> Vec<(String, BoundarySourceFile)> {
+        if let Some(files) = files {
+            let filter = files
+                .iter()
+                .map(|file| relative_to_cwd(cwd, &resolve_against_cwd(cwd, file)))
+                .collect::<BTreeSet<_>>();
+            return filter
+                .into_iter()
+                .filter_map(|file| self.module_dependency_file(cwd, &file).map(|sf| (file, sf)))
+                .collect();
+        }
+        let mut matched: Vec<_> = self
+            .0
+            .get_source_files()
+            .iter()
+            .copied()
+            .filter(|&sf| is_project_source_file(self.0, sf))
+            .map(|sf| (relative_to_cwd(cwd, sf.file_name()), BoundarySourceFile(sf)))
+            .collect();
+        matched.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        matched
+    }
+}
+
+/// Resolves the immediate module target using the active compiler project and workspace mappings.
+pub struct ModuleTargetResolver<'a> {
+    cwd: &'a str,
+    program: &'static Program,
+    workspace_programs: Vec<&'static Program>,
+    sourcemaps: &'a SourceMapCache,
+}
+
+impl<'a> ModuleTargetResolver<'a> {
+    #[must_use]
+    pub fn new(
+        cwd: &'a str,
+        program: BoundaryProgram,
+        workspace_programs: &[BoundaryProgram],
+        sourcemaps: &'a SourceMapCache,
+    ) -> Self {
+        Self {
+            cwd,
+            program: program.0,
+            workspace_programs: workspace_programs.iter().map(|program| program.0).collect(),
+            sourcemaps,
+        }
+    }
+
+    #[must_use]
+    pub fn collect_module_dependencies(
+        &self,
+        checker: &mut BoundaryChecker<'_>,
+        rel_file: &str,
+        file: BoundarySourceFile,
+    ) -> Vec<BoundaryModuleDependency> {
+        let sf = file.0;
+        let mut rows = Vec::new();
+        let mut pending = vec![sf.as_node()];
+        while let Some(node) = pending.pop() {
+            node.for_each_child(&mut |child| {
+                pending.push(child);
+                false
+            });
+            let Some((kind, specifier)) = static_dependency(node) else {
+                continue;
+            };
+            let (is_type_only, bindings) = static_bindings(node, sf, rel_file);
+            let location = node_location(sf, rel_file, node);
+            let specifier_location = node_location(sf, rel_file, specifier);
+            let specifier_text =
+                is_string_literal_like(specifier).then(|| specifier.text().to_owned());
+            let (resolution, target_evidence) =
+                self.resolve_module_dependency(checker, file, specifier, &specifier_location);
+            let mut evidence = vec![EvidenceItem::simple(
+                "source",
+                source_snippet(&slice_source_text(sf, location.start, location.end)),
+                Some(location.clone()),
+            )];
+            evidence.extend(target_evidence);
+            rows.push(BoundaryModuleDependency {
+                kind,
+                specifier: specifier_text,
+                is_type_only,
+                location,
+                specifier_location: Some(specifier_location),
+                syntax: Some(BoundaryNode(node)),
+                bindings,
+                resolution,
+                evidence,
+                specifier_node: specifier,
+            });
+        }
+        rows.sort_unstable_by_key(|row| (row.location.start, row.location.end, row.kind));
+        rows
+    }
+
+    /// Revalidates cached deps for a reused AST against the new compiler resolutions.
+    /// Returns changed rows only when any immediate target or gap differs.
+    #[must_use]
+    pub fn refresh_module_dependencies(
+        &self,
+        checker: &mut BoundaryChecker<'_>,
+        file: BoundarySourceFile,
+        cached: &[BoundaryModuleDependency],
+    ) -> Option<Vec<BoundaryModuleDependency>> {
+        let mut changed = None;
+        for (index, row) in cached.iter().enumerate() {
+            let at = row.specifier_location.as_ref().unwrap_or(&row.location);
+            let (resolution, target) =
+                self.resolve_module_dependency(checker, file, row.specifier_node, at);
+            if resolution != row.resolution || target.as_ref() != row.evidence.get(1) {
+                let updated = &mut changed.get_or_insert_with(|| cached.to_vec())[index];
+                updated.resolution = resolution;
+                updated.evidence.truncate(1);
+                updated.evidence.extend(target);
+            }
+        }
+        changed
+    }
+
+    fn resolve_module_dependency(
+        &self,
+        checker: &mut BoundaryChecker<'_>,
+        file: BoundarySourceFile,
+        specifier: P<Node>,
+        at: &DiagnosticLocation,
+    ) -> (ModuleDependencyResolution, Option<EvidenceItem>) {
+        let Some(text) = is_string_literal_like(specifier).then(|| specifier.text()) else {
+            return (
+                gap(
+                    "dynamic-module-specifier",
+                    "Module specifier is not a static string.".into(),
+                    None,
+                    at,
+                ),
+                None,
+            );
+        };
+        if let Some(resolved) = self
+            .program
+            .get_resolved_module_from_module_specifier(file.0, specifier)
+            .filter(|resolved| resolved.is_resolved())
+        {
+            let package_name = (!resolved.package_id.name.is_empty())
+                .then(|| resolved.package_id.name.to_string());
+            return self.classify(resolved.resolved_file_name, package_name, at);
+        }
+
+        // Ambient modules such as `node:fs` may have a declaration but no physical module resolution.
+        if let Some(symbol) = checker
+            .0
+            .resolve_external_module_name_exported(specifier, None)
+            && let Some(sf) = symbol
+                .declarations()
+                .iter()
+                .find_map(|&node| get_source_file_of_node(node))
+            && (self.program.is_source_file_default_library(sf.path())
+                || !is_first_party_workspace_path(self.cwd, sf.file_name()))
+        {
+            return self.classify(sf.file_name(), None, at);
+        }
+        (
+            gap(
+                "unresolved-module",
+                format!("Module specifier '{text}' could not be resolved."),
+                None,
+                at,
+            ),
+            None,
+        )
+    }
+
+    fn classify(
+        &self,
+        file_name: &str,
+        package_name: Option<String>,
+        at: &DiagnosticLocation,
+    ) -> (ModuleDependencyResolution, Option<EvidenceItem>) {
+        let sf = self.program.get_source_file(file_name);
+        let is_default_library =
+            sf.is_some_and(|sf| self.program.is_source_file_default_library(sf.path()));
+        let is_declaration = tspath::is_declaration_file_name(file_name);
+        let target_file = relative_to_cwd(self.cwd, file_name);
+        if is_default_library || !is_first_party_workspace_path(self.cwd, file_name) {
+            let package_name = package_name.or_else(|| {
+                (!is_default_library)
+                    .then(|| package_name_from_manifest(self.program, file_name))
+                    .flatten()
+            });
+            let declaration_file = is_declaration.then(|| target_file.clone());
+            return (
+                ModuleDependencyResolution::External {
+                    package_name,
+                    declaration_file,
+                },
+                Some(target_evidence("External module", &target_file)),
+            );
+        }
+        if !is_declaration {
+            let in_current_project = sf.is_some_and(|sf| is_project_source_file(self.program, sf));
+            let resolution_source = sf.map_or(FirstPartyResolutionSource::CurrentProject, |sf| {
+                classify_first_party_source(
+                    self.program,
+                    sf,
+                    package_name.is_some() && !in_current_project,
+                )
+            });
+            let package_name = package_name.or_else(|| {
+                (!in_current_project)
+                    .then(|| package_name_from_manifest(self.program, file_name))
+                    .flatten()
+            });
+            return self.resolved(file_name, package_name, resolution_source, None);
+        }
+
+        let package_name =
+            package_name.or_else(|| package_name_from_manifest(self.program, file_name));
+        if let Some((_, source)) =
+            project_reference_source(self.cwd, self.program, &self.workspace_programs, file_name)
+        {
+            return self.resolved(
+                source.file_name(),
+                package_name,
+                FirstPartyResolutionSource::ProjectReference,
+                Some(target_file),
+            );
+        }
+        if let Some(source) = self.declaration_map_entry(file_name) {
+            return self.resolved(
+                &source,
+                package_name,
+                FirstPartyResolutionSource::DeclarationMap,
+                Some(target_file),
+            );
+        }
+        (
+            gap(
+                "missing-first-party-source",
+                format!("No first-party source mapping was found for '{target_file}'."),
+                Some(target_file.clone()),
+                at,
+            ),
+            Some(target_evidence("First-party declaration", &target_file)),
+        )
+    }
+
+    fn declaration_map_entry(&self, file_name: &str) -> Option<String> {
+        let mapper =
+            self.sourcemaps
+                .get_or_load(self.program, &self.workspace_programs, file_name)?;
+        let source = mapper
+            .get_source_position(&DocumentPosition {
+                file_name: file_name.to_string(),
+                pos: 0,
+            })?
+            .file_name;
+        (!tspath::is_declaration_file_name(&source)
+            && is_first_party_workspace_path(self.cwd, &source)
+            && self.program.host().fs().file_exists(&source))
+        .then_some(source)
+    }
+
+    fn resolved(
+        &self,
+        file_name: &str,
+        package_name: Option<String>,
+        resolution_source: FirstPartyResolutionSource,
+        declaration_file: Option<String>,
+    ) -> (ModuleDependencyResolution, Option<EvidenceItem>) {
+        let target_file = relative_to_cwd(self.cwd, file_name);
+        let in_current_project = self
+            .program
+            .get_source_file(file_name)
+            .is_some_and(|sf| is_project_source_file(self.program, sf));
+        let evidence = target_evidence("Resolved module", &target_file);
+        (
+            ModuleDependencyResolution::Resolved {
+                in_current_project,
+                package_name,
+                resolution_source,
+                declaration_file,
+                target_file,
+            },
+            Some(evidence),
+        )
+    }
+}
+
+fn static_dependency(node: P<Node>) -> Option<(ModuleDependencyKind, P<Node>)> {
+    match node.kind() {
+        Kind::ImportDeclaration => Some((
+            ModuleDependencyKind::Import,
+            node.as_import_declaration().module_specifier(),
+        )),
+        Kind::ExportDeclaration => Some((
+            ModuleDependencyKind::Export,
+            node.as_export_declaration().module_specifier()?,
+        )),
+        Kind::ImportEqualsDeclaration => {
+            let reference = node.as_import_equals_declaration().module_reference();
+            (reference.kind() == Kind::ExternalModuleReference).then(|| {
+                (
+                    ModuleDependencyKind::ImportEquals,
+                    reference.as_external_module_reference().expression(),
+                )
+            })
+        }
+        _ => None,
+    }
+}
+
+fn static_bindings(
+    node: P<Node>,
+    sf: P<SourceFile>,
+    rel_file: &str,
+) -> (bool, Vec<BoundaryModuleDependencyBinding>) {
+    let binding = |imported_name: Option<&str>, local_name: P<Node>, is_type_only, syntax| {
+        BoundaryModuleDependencyBinding {
+            imported_name: imported_name.map(str::to_owned),
+            local_name: local_name.text().to_owned(),
+            is_type_only,
+            syntax: BoundaryNode(syntax),
+            location: node_location(sf, rel_file, syntax),
+        }
+    };
+
+    let mut bindings = Vec::new();
+    let whole_type_only = match node.kind() {
+        Kind::ImportDeclaration => {
+            let Some(clause) = node.as_import_declaration().import_clause() else {
+                return (false, bindings);
+            };
+            let clause = clause.as_import_clause();
+            let type_only = clause.phase_modifier() == Kind::TypeKeyword;
+            if let Some(name) = clause.name() {
+                bindings.push(binding(Some("default"), name, type_only, name));
+            }
+            if let Some(named) = clause.named_bindings() {
+                if named.kind() == Kind::NamespaceImport {
+                    bindings.push(binding(
+                        Some("*"),
+                        named.as_namespace_import().name(),
+                        type_only,
+                        named,
+                    ));
+                } else {
+                    bindings.extend(named.as_named_imports().elements().nodes().iter().map(
+                        |&item| {
+                            let spec = item.as_import_specifier();
+                            binding(
+                                Some(spec.property_name().unwrap_or_else(|| spec.name()).text()),
+                                spec.name(),
+                                type_only || spec.is_type_only(),
+                                item,
+                            )
+                        },
+                    ));
+                }
+            }
+            type_only
+        }
+        Kind::ExportDeclaration => {
+            let decl = node.as_export_declaration();
+            let type_only = decl.is_type_only();
+            if let Some(clause) = decl.export_clause() {
+                if clause.kind() == Kind::NamespaceExport {
+                    bindings.push(binding(
+                        Some("*"),
+                        clause.as_namespace_export().name(),
+                        type_only,
+                        clause,
+                    ));
+                } else {
+                    bindings.extend(clause.as_named_exports().elements().nodes().iter().map(
+                        |&item| {
+                            let spec = item.as_export_specifier();
+                            binding(
+                                Some(spec.property_name().unwrap_or_else(|| spec.name()).text()),
+                                spec.name(),
+                                type_only || spec.is_type_only(),
+                                item,
+                            )
+                        },
+                    ));
+                }
+            }
+            type_only
+        }
+        Kind::ImportEqualsDeclaration => {
+            let decl = node.as_import_equals_declaration();
+            bindings.push(binding(None, decl.name(), decl.is_type_only(), node));
+            decl.is_type_only()
+        }
+        _ => false,
+    };
+    (
+        whole_type_only
+            || (!bindings.is_empty() && bindings.iter().all(|binding| binding.is_type_only)),
+        bindings,
+    )
+}
+
+fn gap(
+    kind: &'static str,
+    message: String,
+    declaration_file: Option<String>,
+    at: &DiagnosticLocation,
+) -> ModuleDependencyResolution {
+    ModuleDependencyResolution::Inconclusive {
+        declaration_file,
+        gaps: vec![GapItem::new(kind, message, Some(at.clone()))],
+    }
+}
+
+fn target_evidence(label: &str, target_file: &str) -> EvidenceItem {
+    EvidenceItem::simple(
+        "source",
+        format!("{label} '{target_file}'."),
+        Some(DiagnosticLocation {
+            file: target_file.to_owned(),
+            line: 1,
+            column: 1,
+            end_line: 1,
+            end_column: 1,
+            start: 0,
+            end: 0,
+        }),
+    )
+}
+
+fn source_snippet(text: &str) -> String {
+    let mut snippet = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some((end, _)) = snippet.char_indices().nth(60) {
+        snippet.truncate(end);
+        snippet.push_str("...");
+    }
+    snippet
+}

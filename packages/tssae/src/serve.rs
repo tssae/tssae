@@ -823,6 +823,7 @@ impl EngineServer {
             &summary_config,
             &resolved_package_versions,
         ));
+        let sourcemap_cache = SourceMapCache::for_snapshot(&opened.snapshot_data);
 
         self.next_snapshot_id += 1;
         let snapshot_id = self.next_snapshot_id;
@@ -851,7 +852,7 @@ impl EngineServer {
                 hierarchy_cache: FxHashMap::default(),
                 project_file_catalog_cache: FxHashMap::default(),
                 module_dependencies_cache: FxHashMap::default(),
-                sourcemap_cache: SourceMapCache::default(),
+                sourcemap_cache,
                 resolved_package_versions,
                 summary_config,
                 summary_index,
@@ -975,9 +976,7 @@ impl EngineServer {
                 old,
                 &opened,
                 &params.changed,
-                params.entries.is_some()
-                    || !params.created.is_empty()
-                    || !params.deleted.is_empty(),
+                !params.created.is_empty() || !params.deleted.is_empty(),
             )
         });
 
@@ -987,6 +986,7 @@ impl EngineServer {
             &old_summary_config,
             &resolved_package_versions,
         ));
+        let sourcemap_cache = SourceMapCache::for_snapshot(&opened.snapshot_data);
 
         self.snapshots.insert(
             snapshot_id,
@@ -1013,7 +1013,7 @@ impl EngineServer {
                 hierarchy_cache: FxHashMap::default(),
                 project_file_catalog_cache: FxHashMap::default(),
                 module_dependencies_cache,
-                sourcemap_cache: SourceMapCache::default(),
+                sourcemap_cache,
                 resolved_package_versions,
                 summary_config: old_summary_config,
                 summary_index,

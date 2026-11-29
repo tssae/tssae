@@ -455,6 +455,8 @@ void it("reports the custom condition used by loader calls regardless of static 
     'require.resolve("pkg/conditional");',
     'import.meta.resolve("pkg/conditional");',
     'import.meta.resolve("pkg/default");',
+    'import "pkg/custom-first";',
+    'import "pkg/default-first";',
   ];
   await withTempHost(
     {
@@ -463,7 +465,7 @@ void it("reports the custom condition used by loader calls regardless of static 
         "tsconfig.json": JSON.stringify({
           compilerOptions: {
             module: "NodeNext",
-            customConditions: ["workspace-src"],
+            customConditions: ["workspace-src", "default"],
             types: [],
           },
           files: ["entry.ts"],
@@ -479,6 +481,14 @@ void it("reports the custom condition used by loader calls regardless of static 
               types: "./dist/conditional.d.ts",
             },
             "./default": { default: "./src/default.ts" },
+            "./custom-first": {
+              "workspace-src": "./src/default.ts",
+              default: "./src/default.ts",
+            },
+            "./default-first": {
+              default: "./src/default.ts",
+              "workspace-src": "./src/default.ts",
+            },
           },
         }),
         "packages/pkg/src/conditional.ts": "export {};",
@@ -519,6 +529,8 @@ void it("reports the custom condition used by loader calls regardless of static 
             "custom-conditions",
           ],
           ["module-resolve", "packages/pkg/src/default.ts", "current-project"],
+          ["import", "packages/pkg/src/default.ts", "custom-conditions"],
+          ["import", "packages/pkg/src/default.ts", "current-project"],
         ];
         assert.deepEqual(await readEntries(), expectedCalls);
         host.writeText(

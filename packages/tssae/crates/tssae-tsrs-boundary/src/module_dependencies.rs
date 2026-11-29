@@ -440,7 +440,13 @@ impl<'a> ModuleTargetResolver<'a> {
             return Ok((unresolved_module(text, at), None));
         };
         if let Some(mode) = call_resolution_mode(program, file, kind, outer, specifier) {
-            if let Some((target, package_name)) = resolve_call_module(program, file, text, mode) {
+            if let Some((target, package_name)) = resolve_call_module(
+                program,
+                file,
+                text,
+                mode,
+                self.sourcemaps.filesystem(self.program),
+            ) {
                 return Ok(self.classify(&target, package_name, at, Some((file, text, mode))));
             }
         } else if let Some(resolved) = self
@@ -586,10 +592,17 @@ impl<'a> ModuleTargetResolver<'a> {
         {
             return false;
         }
-        // A package can use a default export even in a project with custom conditions.
-        // Compare with the same lookup without those conditions to identify their effect.
-        resolve_module_path(BoundaryProgram(self.program), file, specifier, mode, false)
-            .is_none_or(|(path, _)| path != target)
+        // Several conditions can lead to the same file. Read the branch selected
+        // by the compiler's resolver for this mode and verify its target.
+        resolve_module_path(
+            BoundaryProgram(self.program),
+            file,
+            specifier,
+            mode,
+            self.sourcemaps.filesystem(self.program),
+            true,
+        )
+        .is_some_and(|result| result.used_custom_conditions && result.target.0 == target)
     }
 
     fn declaration_map_entry(&self, file_name: &str) -> Option<String> {
@@ -600,7 +613,10 @@ impl<'a> ModuleTargetResolver<'a> {
         )?;
         (!tspath::is_declaration_file_name(&source)
             && is_first_party_workspace_path(self.cwd, &source)
-            && self.program.host().fs().file_exists(&source))
+            && self
+                .sourcemaps
+                .filesystem(self.program)
+                .file_exists(&source))
         .then_some(source)
     }
 

@@ -35,6 +35,7 @@ pub fn inherit_module_dependencies_cache(
     // File additions, removals, configuration, and metadata can change lookup
     // results even when the importing file's AST survives the update.
     let refresh_paths = topology_changed
+        || old.entry_specs != updated.entry_specs
         || changed.iter().any(|file| {
             !old_programs
                 .iter()

@@ -2,9 +2,12 @@ use tsrs_ast::{
     FileReference, Kind, Node, NodeFlags, SymbolFlags, get_source_file_of_node, is_external_module,
     is_import_meta, skip_parentheses,
 };
-use tsrs_compiler::CompilerHost;
-use tsrs_core::{ModuleKind, P, arena::Region};
-use tsrs_module::{ResolutionHost, ResolverOptions, new_resolver};
+use tsrs_core::{ModuleKind, P, Tristate, arena::Region};
+use tsrs_diagnostics::RESOLVED_UNDER_CONDITION_0;
+use tsrs_module::{
+    ResolutionHost, ResolverOptions, get_conditions, is_applicable_versioned_types_key,
+    new_resolver,
+};
 use tsrs_vfs::FS;
 
 use crate::boundary::{BoundaryChecker, BoundaryProgram, BoundarySourceFile};
@@ -122,15 +125,18 @@ fn is_unshadowed_require(
         })
 }
 
-struct CompilerResolutionHost<'a>(&'a dyn CompilerHost);
+struct CompilerResolutionHost<'a> {
+    fs: &'a dyn FS,
+    current_directory: &'a str,
+}
 
 impl ResolutionHost for CompilerResolutionHost<'_> {
     fn fs(&self) -> &dyn FS {
-        self.0.fs()
+        self.fs
     }
 
     fn get_current_directory(&self) -> &str {
-        self.0.get_current_directory()
+        self.current_directory
     }
 }
 
@@ -165,6 +171,7 @@ pub fn resolve_call_module(
     sf: BoundarySourceFile,
     specifier: &str,
     mode: ModuleKind,
+    fs: &dyn FS,
 ) -> Option<(String, Option<String>)> {
     if let Some(target) = program
         .0
@@ -173,7 +180,12 @@ pub fn resolve_call_module(
     {
         return Some(module_target(&target));
     }
-    resolve_module_path(program, sf, specifier, mode, true)
+    resolve_module_path(program, sf, specifier, mode, fs, false).map(|result| result.target)
+}
+
+pub struct ModulePathResolution {
+    pub target: (String, Option<String>),
+    pub used_custom_conditions: bool,
 }
 
 pub fn resolve_module_path(
@@ -181,24 +193,47 @@ pub fn resolve_module_path(
     sf: BoundarySourceFile,
     specifier: &str,
     mode: ModuleKind,
-    use_custom_conditions: bool,
-) -> Option<(String, Option<String>)> {
-    let host = CompilerResolutionHost(program.0.host().as_ref());
+    fs: &dyn FS,
+    trace_conditions: bool,
+) -> Option<ModulePathResolution> {
+    let host = CompilerResolutionHost {
+        fs,
+        current_directory: program.0.host().get_current_directory(),
+    };
     // This resolver owns its caches and returns only owned path and package names.
     let arena = Region::new_scratch(0);
     let _scope = arena.enter();
-    let options = if use_custom_conditions {
-        program.0.options()
-    } else {
+    let options = if trace_conditions {
         let mut options = program.0.options().get().clone();
-        options.custom_conditions = None;
+        options.trace_resolution = Tristate::True;
         P::new(options)
+    } else {
+        program.0.options()
     };
     let resolver = new_resolver(ResolverOptions::new(&host, options));
-    let (target, _) = resolver
+    let (target, trace) = resolver
         .resolve_module_name(specifier, sf.0.file_name(), mode, None)
         .ok()?;
-    target.is_resolved().then(|| module_target(&target))
+    let used_custom_conditions = trace_conditions
+        && options.custom_conditions.as_ref().is_some_and(|custom| {
+            let mut standard_options = options.get().clone();
+            standard_options.custom_conditions = None;
+            let standard = get_conditions(&standard_options, mode);
+            let versioned_types = standard.iter().any(|condition| condition == "types");
+            trace.iter().any(|event| {
+                std::ptr::eq(event.message, &RESOLVED_UNDER_CONDITION_0)
+                    && event.args.first().is_some_and(|condition| {
+                        custom.contains(condition)
+                            && condition != "default"
+                            && !standard.contains(condition)
+                            && !(versioned_types && is_applicable_versioned_types_key(condition))
+                    })
+            })
+        });
+    target.is_resolved().then(|| ModulePathResolution {
+        target: module_target(&target),
+        used_custom_conditions,
+    })
 }
 
 pub fn module_target(target: &tsrs_module::ResolvedModule) -> (String, Option<String>) {

@@ -20,8 +20,10 @@ use tsrs_sourcemap::{
     base64_std_decode_string, create_ecma_line_info, get_document_position_mapper,
     try_get_source_mapping_url, try_parse_base64_url,
 };
+use tsrs_vfs::FS;
 use tssae_common::{DeclarationIdentity, DiagnosticLocation, EvidenceItem, GapItem, UnknownReason};
 
+use crate::BoundarySnapshotData;
 use crate::semantic_facade::{
     SemanticFacade, resolve_symbol_for_node, unwrap_aliased_symbol, unwrap_sym_declarations,
 };
@@ -198,11 +200,25 @@ pub fn collect_resolved_packages_for_program(
 /// Snapshot-scoped cache of parsed `.d.ts.map` / inline source-map mappers.
 #[derive(Default, Clone)]
 pub struct SourceMapCache {
+    fs: Option<Arc<dyn FS>>,
     mappers: Arc<Mutex<FxHashMap<String, Option<Arc<DocumentPositionMapper>>>>>,
     empty_map_sources: Arc<Mutex<FxHashMap<String, Option<String>>>>,
 }
 
 impl SourceMapCache {
+    /// Uses the active snapshot's filesystem even when its compiler program was reused.
+    #[must_use]
+    pub fn for_snapshot(snapshot: &BoundarySnapshotData) -> Self {
+        Self {
+            fs: Some(snapshot.0.snapshot.fs()),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn filesystem(&self, program: &'static Program) -> &dyn FS {
+        self.fs.as_deref().unwrap_or_else(|| program.host().fs())
+    }
+
     pub(crate) fn get_or_load(
         &self,
         program: &'static Program,
@@ -218,7 +234,7 @@ impl SourceMapCache {
             }
         }
 
-        let host = FacadeSourceMapHost::new(program, workspace_programs);
+        let host = FacadeSourceMapHost::new(program, workspace_programs, self.filesystem(program));
         let loaded = get_document_position_mapper(&host, generated_file_name).map(Arc::new);
         if let Ok(mut guard) = self.mappers.lock() {
             guard.insert(key, loaded.clone());
@@ -247,7 +263,7 @@ impl SourceMapCache {
         {
             return cached.clone();
         }
-        let host = FacadeSourceMapHost::new(program, workspace_programs);
+        let host = FacadeSourceMapHost::new(program, workspace_programs, self.filesystem(program));
         let source = empty_declaration_map_source(&host, generated_file_name);
         if let Ok(mut guard) = self.empty_map_sources.lock() {
             guard.insert(key, source.clone());
@@ -302,14 +318,20 @@ fn empty_declaration_map_source(
 struct FacadeSourceMapHost<'a> {
     program: &'static Program,
     workspace_programs: &'a [&'static Program],
+    fs: &'a dyn FS,
     line_info_cache: RefCell<FxHashMap<String, Option<Arc<ECMALineInfo>>>>,
 }
 
 impl<'a> FacadeSourceMapHost<'a> {
-    fn new(program: &'static Program, workspace_programs: &'a [&'static Program]) -> Self {
+    fn new(
+        program: &'static Program,
+        workspace_programs: &'a [&'static Program],
+        fs: &'a dyn FS,
+    ) -> Self {
         Self {
             program,
             workspace_programs,
+            fs,
             line_info_cache: RefCell::new(FxHashMap::default()),
         }
     }
@@ -327,7 +349,7 @@ impl SourceMapHost for FacadeSourceMapHost<'_> {
         let info = find_source_file_in_programs(self.program, self.workspace_programs, file_name)
             .map_or_else(
                 || {
-                    self.program.host().fs().read_file(file_name).map(|text| {
+                    self.fs.read_file(file_name).map(|text| {
                         let line_starts = tsrs_core::compute_ecma_line_starts(&text);
                         create_ecma_line_info(text, line_starts)
                     })
@@ -346,7 +368,7 @@ impl SourceMapHost for FacadeSourceMapHost<'_> {
     }
 
     fn read_file(&self, file_name: &str) -> Option<String> {
-        self.program.host().fs().read_file(file_name)
+        self.fs.read_file(file_name)
     }
 }
 

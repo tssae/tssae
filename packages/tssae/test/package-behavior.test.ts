@@ -488,6 +488,37 @@ void describe("tssae first-party implementation resolution", () => {
             isSameInstance(seedInst.instance, mapOutInst.instance),
             true,
           );
+
+          const mapFile = "packages/pkg-map/dist/setup.d.ts.map";
+          const singleSourceMap = host.readText(mapFile);
+          host.writeText(
+            mapFile,
+            JSON.stringify({
+              version: 3,
+              file: "setup.d.ts",
+              sources: ["../src/setup.ts", "../src/index.ts"],
+              names: [],
+              mappings: "",
+            }),
+          );
+          await session.update({ changed: [mapFile] });
+          const readSetup = async () => {
+            const rows = await session
+              .project("packages/app/tsconfig.json")
+              .moduleDependencies({ files: ["packages/app/src/app.ts"] });
+            return rows.find(
+              ({ specifier }) => specifier === "@ws/pkg-map/setup",
+            );
+          };
+          const ambiguous = await readSetup();
+          assert.equal(ambiguous?.status, "inconclusive");
+          assert.equal(ambiguous.gaps[0]?.kind, "missing-first-party-source");
+
+          host.writeText(mapFile, singleSourceMap);
+          await session.update({ changed: [mapFile] });
+          const restored = await readSetup();
+          assert.equal(restored?.status, "resolved");
+          assert.equal(restored.targetFile, "packages/pkg-map/src/setup.ts");
         } finally {
           await session.close();
         }

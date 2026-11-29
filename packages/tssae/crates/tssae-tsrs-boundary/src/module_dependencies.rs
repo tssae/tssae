@@ -2,7 +2,8 @@ use std::{collections::BTreeSet, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 use tsrs_ast::{
-    Kind, Node, SourceFile, get_source_file_of_node, is_source_file_js, is_string_literal_like,
+    Kind, Node, SourceFile, get_source_file_of_node, is_external_module_augmentation,
+    is_module_with_string_literal_name, is_source_file_js, is_string_literal_like,
 };
 use tsrs_compiler::Program;
 use tsrs_core::{ModuleKind, P, tspath};
@@ -460,14 +461,20 @@ impl<'a> ModuleTargetResolver<'a> {
         specifier: P<Node>,
         at: &DiagnosticLocation,
     ) -> DependencyTarget {
-        // Ambient modules such as `node:fs` may have a declaration but no physical module resolution.
+        // The checker can also resolve a file in its default import mode. Only
+        // ambient declarations may supply a target after the requested mode failed.
         if let Some(symbol) = checker
             .0
             .resolve_external_module_name_exported(specifier, None)
             && let Some(sf) = symbol
                 .declarations()
                 .iter()
-                .find_map(|&node| get_source_file_of_node(node))
+                .copied()
+                .filter(|&node| {
+                    is_module_with_string_literal_name(node)
+                        && !is_external_module_augmentation(node)
+                })
+                .find_map(get_source_file_of_node)
         {
             return self.classify(sf.file_name(), None, at, None);
         }

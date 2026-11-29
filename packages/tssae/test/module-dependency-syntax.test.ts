@@ -181,6 +181,8 @@ void test("uses import and require conditions for module resolution calls", asyn
           'require("dual-target");',
           'require.resolve("dual-target");',
           'import.meta.resolve("dual-target");',
+          'import "dual-target/import-only";',
+          'require.resolve("dual-target/import-only");',
           "",
         ].join("\n"),
         "node_modules/dual-target/package.json": JSON.stringify({
@@ -188,6 +190,7 @@ void test("uses import and require conditions for module resolution calls", asyn
           version: "1.0.0",
           exports: {
             ".": { import: "./esm.d.mts", require: "./cjs.d.cts" },
+            "./import-only": { import: "./esm.d.mts" },
           },
         }),
         "node_modules/dual-target/esm.d.mts":
@@ -223,6 +226,8 @@ void test("uses import and require conditions for module resolution calls", asyn
               "external",
               "node_modules/dual-target/esm.d.mts",
             ],
+            ["import", "external", "node_modules/dual-target/esm.d.mts"],
+            ["module-resolve", "inconclusive", null],
           ],
         );
       } finally {

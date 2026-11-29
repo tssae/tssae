@@ -28,6 +28,7 @@ use tssae_tsrs_boundary::{
 
 use crate::comments::{ScannedComment, scan_snapshot_comments};
 use crate::ir_instances::InstanceHandleData;
+use crate::module_dependencies::{ModuleDependenciesCache, inherit_module_dependencies_cache};
 use crate::observe::{EngineRpcMetrics, ObserveCollector, ObserveRequestConfig, elapsed_ms};
 pub use crate::projection::SourceLocation;
 use crate::projection::{QueryStep, execute_query_batch};
@@ -345,6 +346,7 @@ pub struct SnapshotState {
         FxHashMap<(String, FileId), Arc<tssae_analysis::instance_identity::IrFieldWriteIndex>>,
     pub hierarchy_cache: FxHashMap<String, Arc<ProgramHierarchyIndex>>,
     pub project_file_catalog_cache: FxHashMap<String, Arc<BoundaryProjectFileCatalog>>,
+    pub module_dependencies_cache: ModuleDependenciesCache,
     pub sourcemap_cache: SourceMapCache,
     pub resolved_package_versions: FxHashMap<String, Option<String>>,
     pub summary_config: SummaryConfigPayload,
@@ -848,6 +850,7 @@ impl EngineServer {
                 ir_field_write_shards: FxHashMap::default(),
                 hierarchy_cache: FxHashMap::default(),
                 project_file_catalog_cache: FxHashMap::default(),
+                module_dependencies_cache: FxHashMap::default(),
                 sourcemap_cache: SourceMapCache::default(),
                 resolved_package_versions,
                 summary_config,
@@ -967,7 +970,14 @@ impl EngineServer {
                 &opened.snapshot_data,
             );
         observer.record_ir_file_reuse(files_reused, files_invalidated);
-        drop(old_state);
+        let module_dependencies_cache = old_state.map_or_else(FxHashMap::default, |old| {
+            inherit_module_dependencies_cache(
+                old.module_dependencies_cache,
+                &cwd,
+                &opened.project_ids,
+                &opened.snapshot_data,
+            )
+        });
 
         let (resolved_packages, resolved_package_versions) =
             collect_snapshot_resolved_packages(&cwd, &opened.snapshot_data);
@@ -1000,6 +1010,7 @@ impl EngineServer {
                 ir_field_write_shards: FxHashMap::default(),
                 hierarchy_cache: FxHashMap::default(),
                 project_file_catalog_cache: FxHashMap::default(),
+                module_dependencies_cache,
                 sourcemap_cache: SourceMapCache::default(),
                 resolved_package_versions,
                 summary_config: old_summary_config,

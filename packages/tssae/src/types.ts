@@ -25,6 +25,10 @@ import type {
   InstanceTargetRef,
   ProjectedInstanceRow,
 } from "./instance-identity.ts";
+import type {
+  ModuleDependency,
+  ModuleDependencyOptions,
+} from "./module-dependencies.ts";
 import type { EngineCallIoMetrics, QueryObserver } from "./observation.ts";
 import type {
   ImplementationResolutionResult,
@@ -132,6 +136,13 @@ export type SyntaxKind =
   | "InterfaceDeclaration"
   | "TypeAliasDeclaration"
   | "ImportDeclaration"
+  | "ExportDeclaration"
+  | "NamespaceExportDeclaration"
+  | "ImportEqualsDeclaration"
+  | "ExternalModuleReference"
+  | "ImportType"
+  | "ModuleDeclaration"
+  | "MetaProperty"
   | "ImportSpecifier"
   | "ExportSpecifier"
   | "Block"
@@ -328,6 +339,10 @@ export type TypeAtResult = {
 /** Typed query context bound to one opened project and active snapshot. */
 export type ProjectContext = {
   readonly project: ProjectSummary;
+  /** Returns the immediate module references in the selected project source files. */
+  moduleDependencies: (
+    options?: ModuleDependencyOptions,
+  ) => Promise<readonly ModuleDependency[]>;
   findSyntax: (
     options: FindSyntaxOptions,
   ) => Promise<readonly SyntaxNodeResult[]>;

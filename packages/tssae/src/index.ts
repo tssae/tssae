@@ -42,6 +42,12 @@ export {
   type QueryObserver,
 } from "./observation.ts";
 export { isSameInstance } from "./instance-identity.ts";
+export type {
+  ModuleDependency,
+  ModuleDependencyBinding,
+  ModuleDependencyKind,
+  ModuleDependencyOptions,
+} from "./module-dependencies.ts";
 export { openProject } from "./session.ts";
 export {
   defineSummaries,

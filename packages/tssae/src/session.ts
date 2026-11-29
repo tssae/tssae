@@ -38,6 +38,12 @@ import {
   createInstanceIdentityQueries,
 } from "./instance-identity.ts";
 import {
+  toModuleDependency,
+  type EngineModuleDependenciesResult,
+  type ModuleDependency,
+  type ModuleDependencyOptions,
+} from "./module-dependencies.ts";
+import {
   ObservationCollector,
   buildRpcRequestOptions,
   locationMatchesTarget,
@@ -695,6 +701,63 @@ export async function openProject(
       ...(collector.isActive() ? { onQueryCompleted: recordQueryEvent } : {}),
     });
 
+    const runModuleDependencies = async (
+      options: ModuleDependencyOptions = {},
+    ): Promise<readonly ModuleDependency[]> => {
+      assertActiveSnapshot();
+      const queryStart = collector.isActive() ? performance.now() : 0;
+      const batch = await client.request<EngineModuleDependenciesResult>(
+        "query.batch",
+        {
+          snapshotId: activeSnapshotId,
+          projectId: project.projectId,
+          steps: [
+            {
+              op: "moduleDependencies",
+              files: options.files,
+              kinds: options.kinds,
+            },
+          ],
+        },
+        getRpcOptions(),
+      );
+      const { items, reused } = batch.results[0]!;
+      const results = items.map((item) =>
+        toModuleDependency(
+          item,
+          sessionToken,
+          project.projectId,
+          activeSnapshotId,
+          syntaxLocations,
+        ),
+      );
+      for (const item of results) {
+        if (item.status === "inconclusive") recordGaps(item.gaps);
+      }
+      if (collector.isActive()) {
+        const target = collector.explainTarget;
+        collector.recordQuery({
+          op: "moduleDependencies",
+          projectId: project.projectId,
+          provider: "engine",
+          cacheStatus: reused ? "reused" : "computed",
+          candidateCount: results.length,
+          durationMs: performance.now() - queryStart,
+          summary: `moduleDependencies -> ${results.length} item(s)`,
+          ...(target !== undefined
+            ? {
+                matchedLocations: results
+                  .map((item) => item.location)
+                  .filter((location) =>
+                    locationMatchesTarget(location, target),
+                  ),
+              }
+            : {}),
+        });
+      }
+      return results;
+    };
+
     const runFindSyntax = async (
       query: FindSyntaxOptions,
       recordRuleQuery = true,
@@ -1129,6 +1192,7 @@ export async function openProject(
       ...callEffectsQueries,
       ...instanceQueries,
       ...packageImplQueries,
+      moduleDependencies: runModuleDependencies,
       findSyntax: (query: FindSyntaxOptions) => runFindSyntax(query, true),
       typeAt: (targets: readonly SyntaxRef[]) => runTypeAt(targets, true),
       listBranches: (functions: readonly SyntaxRef[]) =>

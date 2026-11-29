@@ -1,0 +1,149 @@
+use std::{collections::BTreeMap, sync::Arc};
+
+use rustc_hash::FxHashMap;
+use serde::Serialize;
+use tssae_common::{DiagnosticLocation, EvidenceItem};
+use tssae_tsrs_boundary::module_dependencies::{
+    BoundaryModuleDependency, ModuleDependencyKind, ModuleDependencyResolution,
+    ModuleTargetResolver,
+};
+use tssae_tsrs_boundary::{
+    BoundaryChecker, BoundaryProgram, BoundaryProjectId, BoundarySnapshotData, BoundarySourceFile,
+};
+
+use crate::serve::SnapshotState;
+
+pub type ModuleDependenciesCache = FxHashMap<String, FxHashMap<String, CachedModuleDependencyFile>>;
+
+pub struct CachedModuleDependencyFile {
+    source_file: BoundarySourceFile,
+    rows: Arc<Vec<BoundaryModuleDependency>>,
+    needs_refresh: bool,
+}
+
+pub fn inherit_module_dependencies_cache(
+    mut cache: ModuleDependenciesCache,
+    cwd: &str,
+    projects: &BTreeMap<String, BoundaryProjectId>,
+    snapshot: &BoundarySnapshotData,
+) -> ModuleDependenciesCache {
+    cache.retain(|project_id, files| {
+        let Some(program) = projects
+            .get(project_id)
+            .and_then(|project| snapshot.get_program(project).ok())
+        else {
+            return false;
+        };
+        files.retain(|file, cached| {
+            cached.needs_refresh = true;
+            program.module_dependency_file(cwd, file) == Some(cached.source_file)
+        });
+        !files.is_empty()
+    });
+    cache
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ModuleDependencyBindingRow {
+    imported_name: Option<String>,
+    local_name: String,
+    is_type_only: bool,
+    syntax: String,
+    location: DiagnosticLocation,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModuleDependencyRow {
+    file: String,
+    kind: ModuleDependencyKind,
+    specifier: Option<String>,
+    is_type_only: bool,
+    location: DiagnosticLocation,
+    specifier_location: Option<DiagnosticLocation>,
+    syntax: Option<String>,
+    bindings: Vec<ModuleDependencyBindingRow>,
+    #[serde(flatten)]
+    resolution: ModuleDependencyResolution,
+    evidence: Vec<EvidenceItem>,
+}
+
+pub fn run_module_dependencies(
+    snapshot: &mut SnapshotState,
+    project_id: &str,
+    program: BoundaryProgram,
+    checker: &mut BoundaryChecker<'_>,
+    files: Option<&[String]>,
+    kinds: Option<&[ModuleDependencyKind]>,
+) -> (Vec<ModuleDependencyRow>, bool) {
+    if files.is_some_and(<[_]>::is_empty) || kinds.is_some_and(<[_]>::is_empty) {
+        return (Vec::new(), true);
+    }
+
+    let cwd = snapshot.cwd.clone();
+    let workspace_programs = snapshot.workspace_programs();
+    let sourcemaps = snapshot.sourcemap_cache.clone();
+    let resolver = ModuleTargetResolver::new(&cwd, program, &workspace_programs, &sourcemaps);
+    let mut rows = Vec::new();
+    let mut reused = true;
+    for (file, source_file) in program.module_dependency_files(&snapshot.cwd, files) {
+        let cached = snapshot
+            .module_dependencies_cache
+            .entry(project_id.to_owned())
+            .or_default()
+            .entry(file.clone())
+            .or_insert_with(|| {
+                reused = false;
+                CachedModuleDependencyFile {
+                    source_file,
+                    rows: Arc::new(resolver.collect_module_dependencies(
+                        checker,
+                        &file,
+                        source_file,
+                    )),
+                    needs_refresh: false,
+                }
+            });
+        if cached.needs_refresh {
+            if let Some(updated) =
+                resolver.refresh_module_dependencies(checker, source_file, &cached.rows)
+            {
+                cached.rows = Arc::new(updated);
+                reused = false;
+            }
+            cached.needs_refresh = false;
+        }
+        let dependencies = Arc::clone(&cached.rows);
+        for dep in dependencies
+            .iter()
+            .filter(|dep| kinds.is_none_or(|kinds| kinds.contains(&dep.kind)))
+        {
+            rows.push(ModuleDependencyRow {
+                file: file.clone(),
+                kind: dep.kind,
+                specifier: dep.specifier.clone(),
+                is_type_only: dep.is_type_only,
+                location: dep.location.clone(),
+                specifier_location: dep.specifier_location.clone(),
+                syntax: dep
+                    .syntax
+                    .map(|node| snapshot.alloc_syntax(project_id, node)),
+                bindings: dep
+                    .bindings
+                    .iter()
+                    .map(|binding| ModuleDependencyBindingRow {
+                        imported_name: binding.imported_name.clone(),
+                        local_name: binding.local_name.clone(),
+                        is_type_only: binding.is_type_only,
+                        syntax: snapshot.alloc_syntax(project_id, binding.syntax),
+                        location: binding.location.clone(),
+                    })
+                    .collect(),
+                resolution: dep.resolution.clone(),
+                evidence: dep.evidence.clone(),
+            });
+        }
+    }
+    (rows, reused)
+}

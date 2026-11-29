@@ -34,7 +34,7 @@ async function buildTsProject(
 }
 
 void describe("tssae first-party implementation resolution", () => {
-  void it("resolves first-party monorepo implementations in priority order: project references, customConditions, and declarationMap", async () => {
+  void it("resolves first-party implementations and module entries through project references, custom conditions, and declaration maps", async () => {
     await withTempHost(
       {
         files: {
@@ -114,6 +114,10 @@ void describe("tssae first-party implementation resolution", () => {
                 types: "./dist/index.d.ts",
                 default: "./dist/index.js",
               },
+              "./facade": {
+                types: "./dist/facade.d.ts",
+                default: "./dist/facade.js",
+              },
             },
           }),
           "packages/pkg-map/tsconfig.json": JSON.stringify({
@@ -135,6 +139,8 @@ void describe("tssae first-party implementation resolution", () => {
             "}",
             "",
           ].join("\n"),
+          "packages/pkg-map/src/facade.ts":
+            'export { mapRelay } from "./index.js";',
 
           "packages/pkg-priority/package.json": JSON.stringify({
             name: "@ws/pkg-priority",
@@ -196,6 +202,7 @@ void describe("tssae first-party implementation resolution", () => {
             'import { refRelay } from "@ws/pkg-ref";',
             'import { condRelay } from "@ws/pkg-cond";',
             'import { mapRelay } from "@ws/pkg-map";',
+            'import "@ws/pkg-map/facade";',
             'import { priorityRelay } from "@ws/pkg-priority";',
             'import { localHelper } from "./local.js";',
             "",
@@ -260,6 +267,69 @@ void describe("tssae first-party implementation resolution", () => {
         });
         try {
           const ctx = session.project("packages/app/tsconfig.json");
+          const dependencies = await ctx.moduleDependencies({
+            files: ["packages/app/src/app.ts"],
+          });
+          assert.deepEqual(
+            dependencies.map((dependency) => {
+              assert.equal(
+                dependency.status,
+                "resolved",
+                dependency.specifier ?? "",
+              );
+              return [
+                dependency.packageName,
+                dependency.targetFile,
+                dependency.resolutionSource,
+                dependency.declarationFile,
+                dependency.inCurrentProject,
+              ];
+            }),
+            [
+              [
+                "@ws/pkg-ref",
+                "packages/pkg-ref/src/index.ts",
+                "project-reference",
+                "packages/pkg-ref/dist/index.d.ts",
+                false,
+              ],
+              [
+                "@ws/pkg-cond",
+                "packages/pkg-cond/src/index.ts",
+                "custom-conditions",
+                null,
+                false,
+              ],
+              [
+                "@ws/pkg-map",
+                "packages/pkg-map/src/index.ts",
+                "declaration-map",
+                "packages/pkg-map/dist/index.d.ts",
+                false,
+              ],
+              [
+                "@ws/pkg-map",
+                "packages/pkg-map/src/facade.ts",
+                "declaration-map",
+                "packages/pkg-map/dist/facade.d.ts",
+                false,
+              ],
+              [
+                "@ws/pkg-priority",
+                "packages/pkg-priority/src/index.ts",
+                "project-reference",
+                null,
+                false,
+              ],
+              [
+                null,
+                "packages/app/src/local.ts",
+                "current-project",
+                null,
+                true,
+              ],
+            ],
+          );
           const calls = await ctx.findSyntax({
             files: ["packages/app/src/app.ts"],
             kinds: ["CallExpression"],
@@ -487,6 +557,15 @@ void describe("tssae first-party implementation resolution", () => {
         });
         try {
           const ctx = session.project();
+          const [dependency] = await ctx.moduleDependencies({
+            files: ["packages/app/src/app.ts"],
+          });
+          assert.equal(dependency?.status, "inconclusive");
+          assert.equal(
+            dependency.declarationFile,
+            "packages/pkg-dts-only/dist/index.d.ts",
+          );
+          assert.equal(dependency.gaps[0]?.kind, "missing-first-party-source");
           const calls = await ctx.findSyntax({
             files: ["packages/app/src/app.ts"],
             kinds: ["CallExpression"],

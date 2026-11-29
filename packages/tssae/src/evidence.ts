@@ -24,6 +24,7 @@ import type {
   ProjectedInstanceRow,
   ResolvedInstanceInfo,
 } from "./instance-identity.ts";
+import type { ModuleDependency } from "./module-dependencies.ts";
 import type { ImplementationResolutionResult } from "./package-impl.ts";
 import type {
   CallProjectionSelection,
@@ -68,6 +69,7 @@ export type SelectableQueryResult =
   | ImplicitExceptionCleanupOutcome
   | CleanupSiteInfo
   | ImplementationResolutionResult
+  | ModuleDependency
   | SyntaxNodeResult
   | ProjectedSyntaxLookupRow<SyntaxLookupSelection>
   | ProjectedDeclarationRow<DeclarationProjectionSelection>

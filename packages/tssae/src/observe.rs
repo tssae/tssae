@@ -223,10 +223,21 @@ impl ObserveCollector {
         candidate_count: usize,
         raw_details: Vec<EngineStepDetail>,
     ) {
+        self.record_step_with_cache(op, step_start, candidate_count, false, raw_details);
+    }
+
+    pub fn record_step_with_cache(
+        &mut self,
+        op: &'static str,
+        step_start: Option<Instant>,
+        candidate_count: usize,
+        reused: bool,
+        raw_details: Vec<EngineStepDetail>,
+    ) {
         self.push_step_metrics(
             op,
             "engine",
-            "computed",
+            if reused { "reused" } else { "computed" },
             step_start,
             candidate_count,
             raw_details,

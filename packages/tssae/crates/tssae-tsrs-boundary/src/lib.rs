@@ -9,6 +9,7 @@ pub mod hierarchy;
 pub mod impl_resolution;
 #[deny(clippy::wildcard_enum_match_arm)]
 pub mod ir_lower;
+pub mod module_dependencies;
 pub mod projects;
 pub mod semantic_facade;
 pub mod syntax_view;

@@ -20,6 +20,7 @@ const VALID_QUERIES = new Set<SemanticQueryName>([
   "instanceCleanup",
   "callEffects",
   "resolveImplementations",
+  "moduleDependencies",
 ]);
 
 const VALID_CHANNELS = new Set<SemanticOutcomeChannel>([

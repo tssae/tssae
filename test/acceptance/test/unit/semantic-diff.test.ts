@@ -93,7 +93,7 @@ function createControlledFixtureProject(rootDir: string): void {
 }
 
 void describe("semantic diff query digest", () => {
-  void it("collects all 8 query categories deterministically without temporary handle IDs", async () => {
+  void it("collects query categories deterministically without temporary handle IDs", async () => {
     const tempDir = mkdtempSync(join(tmpdir(), "tssae-digest-fixture-"));
     try {
       createControlledFixtureProject(tempDir);
@@ -136,12 +136,35 @@ void describe("semantic diff query digest", () => {
         "instanceCleanup",
         "callEffects",
         "resolveImplementations",
+        "moduleDependencies",
       ] as const) {
         assert.ok(
           seenQueries.has(expectedQuery),
           `Expected query category "${expectedQuery}" in digest`,
         );
       }
+
+      const dependencySamples = parsedDigest.samples.filter(
+        (sample) => sample.query === "moduleDependencies",
+      );
+      assert.deepEqual(
+        dependencySamples.map(({ file, location, targetId, status }) => ({
+          file,
+          line: location.line,
+          column: location.column,
+          targetId,
+          status,
+        })),
+        [
+          {
+            file: "src/main.ts",
+            line: 1,
+            column: 1,
+            targetId: "import@1:1-1:60",
+            status: "resolved",
+          },
+        ],
+      );
 
       const branchChannels = new Set(
         parsedDigest.samples
@@ -202,6 +225,77 @@ function makeSample(
 const BASELINE_SHA = "cdfa2ef2aad2675131b7235fada6788a449f80e2";
 
 void describe("diffDigests pure gate evaluation", () => {
+  void it("reports the first module dependency unknowns without blocking an older baseline", () => {
+    const existing = makeSample({
+      query: "valuePropagation",
+      targetId: "vp-1",
+      status: "proved",
+    });
+    const dependency = makeSample({
+      query: "moduleDependencies",
+      targetId: "import@42:3-42:20",
+      status: "inconclusive",
+    });
+    const result = diffDigests(
+      makeSyntheticDigest([existing]),
+      makeSyntheticDigest([existing, dependency]),
+      { baselineCommit: BASELINE_SHA },
+    );
+
+    assert.equal(result.passed, true);
+    assert.equal(result.unknownIncreases.length, 0);
+    assert.equal(
+      result.unknownDeltas.find((delta) => delta.query === "moduleDependencies")
+        ?.netDelta,
+      1,
+    );
+  });
+
+  void it("blocks module dependency regressions once the baseline has samples", () => {
+    const baseline = [
+      makeSample({
+        query: "moduleDependencies",
+        targetId: "import@42:3-42:20",
+        status: "resolved",
+      }),
+      makeSample({
+        query: "moduleDependencies",
+        targetId: "import@43:3-43:20",
+        status: "external",
+      }),
+      makeSample({
+        query: "moduleDependencies",
+        targetId: "export@44:3-44:20",
+        status: "resolved",
+      }),
+    ] as const;
+    const result = diffDigests(
+      makeSyntheticDigest(baseline),
+      makeSyntheticDigest([
+        { ...baseline[0], status: "external" },
+        { ...baseline[1], status: "resolved" },
+        { ...baseline[2], status: "inconclusive" },
+      ]),
+      { baselineCommit: BASELINE_SHA },
+    );
+
+    assert.equal(result.passed, false);
+    assert.deepEqual(
+      result.inversions.map(({ fromStatus, toStatus }) => [
+        fromStatus,
+        toStatus,
+      ]),
+      [
+        ["resolved", "external"],
+        ["external", "resolved"],
+      ],
+    );
+    assert.deepEqual(
+      result.unknownIncreases.map(({ target }) => target),
+      ["export@44:3-44:20"],
+    );
+  });
+
   void it("passes on zero diff and on precision improvements", () => {
     const baseline = makeSyntheticDigest([
       makeSample({
@@ -474,7 +568,7 @@ void describe("semantic diff waivers and baseline hash matching", () => {
           waivers: [
             {
               baselineCommit: BASELINE_SHA,
-              query: "valuePropagation",
+              query: "moduleDependencies",
               file: "src/a.ts",
               target: "vp-1",
               fromStatus: "proved",
@@ -488,6 +582,7 @@ void describe("semantic diff waivers and baseline hash matching", () => {
       const loaded = loadSemanticDiffWaivers(validFile);
       assert.equal(loaded.length, 1);
       assert.equal(loaded[0]?.baselineCommit, BASELINE_SHA);
+      assert.equal(loaded[0]?.query, "moduleDependencies");
 
       const invalidFile = join(tempDir, "bad-waivers.json");
       writeFileSync(

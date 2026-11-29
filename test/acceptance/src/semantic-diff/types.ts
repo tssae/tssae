@@ -6,7 +6,8 @@ export type SemanticQueryName =
   | "resolveInstances"
   | "instanceCleanup"
   | "callEffects"
-  | "resolveImplementations";
+  | "resolveImplementations"
+  | "moduleDependencies";
 
 export type SemanticOutcomeChannel = "primary" | "implicitExceptions";
 

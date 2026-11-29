@@ -239,15 +239,13 @@ export function diffDigests(
     }
   }
 
-  for (const base of baselineMap.values()) {
-    registerBucket(base.query, base.channel);
-  }
-
+  const baselineBuckets = new Set<SampleBucketKey>();
   const baselineUnknownCounts = new Map<SampleBucketKey, number>();
   for (const sample of baseline.samples) {
+    const bKey = registerBucket(sample.query, sample.channel);
+    baselineBuckets.add(bKey);
     const unknownStatus = unknownStatusForQuery(sample.query);
     if (sample.status === unknownStatus) {
-      const bKey = bucketKey(sample.query, sample.channel);
       baselineUnknownCounts.set(
         bKey,
         (baselineUnknownCounts.get(bKey) ?? 0) + 1,
@@ -292,7 +290,11 @@ export function diffDigests(
       netDelta,
     });
 
-    if (netDelta > 0) {
+    // Older baselines do not expose moduleDependencies at all. Keep the
+    // counts visible, but require baseline coverage before blocking an increase.
+    const isFirstModuleDependencyBucket =
+      meta.query === "moduleDependencies" && !baselineBuckets.has(bKey);
+    if (netDelta > 0 && !isFirstModuleDependencyBucket) {
       const findings = unwaivedIntoUnknownByBucket.get(bKey) ?? [];
       if (findings.length > 0) {
         unknownIncreases.push(...findings);

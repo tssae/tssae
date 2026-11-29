@@ -118,6 +118,7 @@ void describe("tssae first-party implementation resolution", () => {
                 types: "./dist/facade.d.ts",
                 default: "./dist/facade.js",
               },
+              "./setup": { types: "./dist/setup.d.ts" },
             },
           }),
           "packages/pkg-map/tsconfig.json": JSON.stringify({
@@ -127,6 +128,7 @@ void describe("tssae first-party implementation resolution", () => {
               declarationMap: true,
               target: "ES2022",
               module: "NodeNext",
+              moduleDetection: "force",
               moduleResolution: "NodeNext",
               rootDir: "src",
               outDir: "dist",
@@ -141,6 +143,7 @@ void describe("tssae first-party implementation resolution", () => {
           ].join("\n"),
           "packages/pkg-map/src/facade.ts":
             'export { mapRelay } from "./index.js";',
+          "packages/pkg-map/src/setup.ts": 'globalThis.console.log("setup");',
 
           "packages/pkg-priority/package.json": JSON.stringify({
             name: "@ws/pkg-priority",
@@ -205,6 +208,7 @@ void describe("tssae first-party implementation resolution", () => {
             'import "@ws/pkg-map/facade";',
             'import { priorityRelay } from "@ws/pkg-priority";',
             'import { localHelper } from "./local.js";',
+            'import "@ws/pkg-map/setup";',
             "",
             "class Token {",
             "  readonly id: number;",
@@ -229,6 +233,17 @@ void describe("tssae first-party implementation resolution", () => {
           await buildTsProject(host.rootDir, "packages/pkg-ref/tsconfig.json");
           await buildTsProject(host.rootDir, "packages/pkg-cond/tsconfig.json");
           await buildTsProject(host.rootDir, "packages/pkg-map/tsconfig.json");
+          host.writeText(
+            "packages/pkg-map/dist/facade.d.ts.map",
+            JSON.stringify({
+              version: 3,
+              file: "facade.d.ts",
+              sourceRoot: "",
+              sources: ["../src/facade.ts", "../src/index.ts"],
+              names: [],
+              mappings: "AAAA;ACAA",
+            }),
+          );
           await buildTsProject(
             host.rootDir,
             "packages/pkg-priority/tsconfig.json",
@@ -327,6 +342,13 @@ void describe("tssae first-party implementation resolution", () => {
                 "current-project",
                 null,
                 true,
+              ],
+              [
+                "@ws/pkg-map",
+                "packages/pkg-map/src/setup.ts",
+                "declaration-map",
+                "packages/pkg-map/dist/setup.d.ts",
+                false,
               ],
             ],
           );

@@ -972,10 +972,12 @@ impl EngineServer {
         observer.record_ir_file_reuse(files_reused, files_invalidated);
         let module_dependencies_cache = old_state.map_or_else(FxHashMap::default, |old| {
             inherit_module_dependencies_cache(
-                old.module_dependencies_cache,
-                &cwd,
-                &opened.project_ids,
-                &opened.snapshot_data,
+                old,
+                &opened,
+                &params.changed,
+                params.entries.is_some()
+                    || !params.created.is_empty()
+                    || !params.deleted.is_empty(),
             )
         });
 

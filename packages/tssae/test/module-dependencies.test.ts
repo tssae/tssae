@@ -4,7 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it } from "node:test";
 
-import { withTempHost, writeSyntheticPackage } from "@tssae/test-hosts";
+import {
+  linkNodeModulesPackage,
+  withTempHost,
+  writeSyntheticPackage,
+} from "@tssae/test-hosts";
 import {
   evidenceOf,
   extractBasisEvidence,
@@ -231,11 +235,21 @@ void it("reuses unchanged file dependencies and refreshes edited imports and tar
 
         host.writeText("later.ts", "export const later = 1;");
         await session.update({ created: ["later.ts"] });
+        host.writeText("dep.ts", "export const value = 2;");
+        await session.update({ changed: ["dep.ts"] });
         const [resolved] = await project().moduleDependencies({
           files: ["entry.ts"],
         });
         assert.equal(resolved?.status, "resolved");
         assert.equal(resolved.targetFile, "later.ts");
+        assert.equal(events.at(-1)?.cacheStatus, "computed");
+
+        host.removePath("later.ts");
+        await session.update({ deleted: ["later.ts"] });
+        const [removed] = await project().moduleDependencies({
+          files: ["entry.ts"],
+        });
+        assert.equal(removed?.status, "inconclusive");
         assert.equal(events.at(-1)?.cacheStatus, "computed");
 
         host.writeText("entry.ts", "export {};");
@@ -265,6 +279,247 @@ void it("reuses unchanged file dependencies and refreshes edited imports and tar
           );
         } finally {
           await fresh.close();
+        }
+      } finally {
+        await session.close();
+      }
+    },
+  );
+});
+
+void it("refreshes require dependencies when another file adds or removes a global binding", async () => {
+  const unshadowed = "const unrelated = 1;";
+  await withTempHost(
+    {
+      files: {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: {
+            module: "commonjs",
+            moduleDetection: "legacy",
+            types: [],
+          },
+          files: ["entry.ts", "globals.ts", "keep.ts", "target.ts"],
+        }),
+        "entry.ts": 'require("./target");\nrequire.resolve("./target");',
+        "globals.ts": unshadowed,
+        "keep.ts": 'import("./target");',
+        "target.ts": "export const value = 1;",
+      },
+    },
+    async (host) => {
+      const session = await openProject({ cwd: host.rootDir });
+      try {
+        const events: QueryCompletedEvent[] = [];
+        const project = () =>
+          session.project(undefined, {
+            observer: {
+              observe: "detail",
+              onQueryCompleted: (event) => events.push(event),
+            },
+          });
+        const entry = { files: ["entry.ts"] };
+        const keep = { files: ["keep.ts"] };
+        const signature = (rows: readonly ModuleDependency[]) =>
+          rows.map((row) => [
+            row.kind,
+            row.status,
+            row.status === "resolved" ? row.targetFile : null,
+          ]);
+        const requireDependencies = [
+          ["require", "resolved", "target.ts"],
+          ["module-resolve", "resolved", "target.ts"],
+        ];
+        const keepDependencies = [["dynamic-import", "resolved", "target.ts"]];
+        assert.deepEqual(
+          signature(await project().moduleDependencies(entry)),
+          requireDependencies,
+        );
+        assert.deepEqual(
+          signature(await project().moduleDependencies(keep)),
+          keepDependencies,
+        );
+
+        host.writeText("globals.ts", "const unrelated = 2;");
+        await session.update({ changed: ["globals.ts"] });
+        assert.deepEqual(
+          signature(await project().moduleDependencies(entry)),
+          requireDependencies,
+        );
+        assert.equal(events.at(-1)?.cacheStatus, "reused");
+
+        const shadowing = [
+          "function require(specifier: string) { return specifier; }",
+          "namespace require { export function resolve(specifier: string) { return specifier; } }",
+        ].join("\n");
+        for (const [globals, expected] of [
+          [shadowing, []],
+          [unshadowed, requireDependencies],
+        ] as const) {
+          host.writeText("globals.ts", globals);
+          await session.update({ changed: ["globals.ts"] });
+          const fresh = await openProject({ cwd: host.rootDir });
+          try {
+            const cold = signature(
+              await fresh.project().moduleDependencies(entry),
+            );
+            assert.deepEqual(cold, expected);
+            assert.deepEqual(
+              signature(await project().moduleDependencies(entry)),
+              cold,
+            );
+            assert.equal(events.at(-1)?.cacheStatus, "computed");
+          } finally {
+            await fresh.close();
+          }
+          assert.deepEqual(
+            signature(await project().moduleDependencies(keep)),
+            keepDependencies,
+          );
+          assert.equal(events.at(-1)?.cacheStatus, "reused");
+        }
+      } finally {
+        await session.close();
+      }
+    },
+  );
+});
+
+void it("distinguishes a first-party ambient declaration from a missing module", async () => {
+  await withTempHost(
+    {
+      files: {
+        "tsconfig.json":
+          '{"compilerOptions":{"types":[]},"files":["entry.ts","ambient.d.ts"]}',
+        "entry.ts": 'import "present-virtual";\nimport "absent-virtual";',
+        "ambient.d.ts": 'declare module "present-virtual" {}',
+      },
+    },
+    async (host) => {
+      const session = await openProject({ cwd: host.rootDir });
+      try {
+        const rows = await session
+          .project()
+          .moduleDependencies({ files: ["entry.ts"] });
+        assert.deepEqual(
+          rows.map((row) => {
+            assert.equal(row.status, "inconclusive");
+            return [row.specifier, row.gaps[0]?.kind, row.declarationFile];
+          }),
+          [
+            ["present-virtual", "missing-first-party-source", "ambient.d.ts"],
+            ["absent-virtual", "unresolved-module", null],
+          ],
+        );
+      } finally {
+        await session.close();
+      }
+    },
+  );
+});
+
+void it("reports the custom condition used by loader calls regardless of static imports", async () => {
+  const calls = [
+    'require("pkg/conditional");',
+    'require.resolve("pkg/conditional");',
+    'import.meta.resolve("pkg/conditional");',
+    'import.meta.resolve("pkg/default");',
+  ];
+  await withTempHost(
+    {
+      files: {
+        "package.json": '{"type":"module"}',
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: {
+            module: "NodeNext",
+            customConditions: ["workspace-src"],
+            types: [],
+          },
+          files: ["entry.ts"],
+        }),
+        "entry.ts": calls.join("\n"),
+        "packages/pkg/package.json": JSON.stringify({
+          name: "pkg",
+          version: "1.0.0",
+          type: "module",
+          exports: {
+            "./conditional": {
+              "workspace-src": "./src/conditional.ts",
+              types: "./dist/conditional.d.ts",
+            },
+            "./default": { default: "./src/default.ts" },
+          },
+        }),
+        "packages/pkg/src/conditional.ts": "export {};",
+        "packages/pkg/src/default.ts": "export {};",
+        "packages/pkg/dist/conditional.d.ts": "export {};",
+      },
+      setup: (host) =>
+        linkNodeModulesPackage(
+          host.rootDir,
+          "pkg",
+          host.resolvePath("packages/pkg"),
+        ),
+    },
+    async (host) => {
+      const session = await openProject({ cwd: host.rootDir });
+      try {
+        const readEntries = async () => {
+          const rows = await session
+            .project()
+            .moduleDependencies({ files: ["entry.ts"] });
+          return rows.map((row) => {
+            assert.equal(row.status, "resolved");
+            assert.equal(row.packageName, "pkg");
+            assert.equal(row.inCurrentProject, false);
+            return [row.kind, row.targetFile, row.resolutionSource];
+          });
+        };
+        const expectedCalls = [
+          ["require", "packages/pkg/src/conditional.ts", "custom-conditions"],
+          [
+            "module-resolve",
+            "packages/pkg/src/conditional.ts",
+            "custom-conditions",
+          ],
+          [
+            "module-resolve",
+            "packages/pkg/src/conditional.ts",
+            "custom-conditions",
+          ],
+          ["module-resolve", "packages/pkg/src/default.ts", "current-project"],
+        ];
+        assert.deepEqual(await readEntries(), expectedCalls);
+        host.writeText(
+          "entry.ts",
+          [...calls, 'import "pkg/conditional";', 'import "pkg/default";'].join(
+            "\n",
+          ),
+        );
+        await session.update({ changed: ["entry.ts"] });
+        assert.deepEqual(await readEntries(), [
+          ...expectedCalls,
+          ["import", "packages/pkg/src/conditional.ts", "custom-conditions"],
+          ["import", "packages/pkg/src/default.ts", "current-project"],
+        ]);
+
+        host.writeText(
+          "tsconfig.json",
+          '{"compilerOptions":{"module":"NodeNext","types":[]},"files":["entry.ts"]}',
+        );
+        await session.update({ changed: ["tsconfig.json"] });
+        const changed = await session
+          .project()
+          .moduleDependencies({ files: ["entry.ts"] });
+        const conditional = changed.filter(
+          ({ specifier }) => specifier === "pkg/conditional",
+        );
+        assert.equal(conditional.length, 4);
+        for (const row of conditional) {
+          assert.equal(row.status, "inconclusive");
+          assert.equal(
+            row.declarationFile,
+            "packages/pkg/dist/conditional.d.ts",
+          );
         }
       } finally {
         await session.close();

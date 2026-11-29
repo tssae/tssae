@@ -1,22 +1,21 @@
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 use tsrs_ast::{
     Kind, Node, SourceFile, get_source_file_of_node, is_source_file_js, is_string_literal_like,
 };
 use tsrs_compiler::Program;
-use tsrs_core::{P, tspath};
-use tsrs_sourcemap::DocumentPosition;
+use tsrs_core::{ModuleKind, P, tspath};
 use tssae_common::{DiagnosticLocation, EvidenceItem, GapItem};
 
 use crate::boundary::{BoundaryChecker, BoundaryNode, BoundaryProgram, BoundarySourceFile};
 use crate::impl_resolution::{
-    FirstPartyResolutionSource, SourceMapCache, classify_first_party_source,
-    is_first_party_workspace_path, package_name_from_manifest, project_reference_source,
+    FirstPartyResolutionSource, SourceMapCache, is_first_party_workspace_path,
+    package_name_from_manifest, project_reference_source,
 };
 use crate::module_dependency_candidates::{
-    ReferenceDependency, extended_dependency, reference_dependencies, resolve_call_module,
-    resolve_reference_dependency,
+    ReferenceDependency, RequireBinding, call_resolution_mode, extended_dependency, module_target,
+    reference_dependencies, resolve_call_module, resolve_module_path, resolve_reference_dependency,
 };
 use crate::syntax_view::{
     is_project_source_file, node_location, relative_to_cwd, resolve_against_cwd, slice_source_text,
@@ -84,7 +83,10 @@ pub struct BoundaryModuleDependency {
     pub resolution: ModuleDependencyResolution,
     pub evidence: Vec<EvidenceItem>,
     source: DependencySource,
+    ambient_specifier: Option<P<Node>>,
 }
+
+type DependencyTarget = (ModuleDependencyResolution, Option<EvidenceItem>);
 
 #[derive(Clone, Copy)]
 enum DependencySource {
@@ -135,7 +137,36 @@ struct DependencyCandidate {
     bindings: Vec<BoundaryModuleDependencyBinding>,
 }
 
+pub struct BoundaryModuleDependencies {
+    pub rows: Arc<Vec<BoundaryModuleDependency>>,
+    require_bindings: Vec<RequireBinding>,
+}
+
 impl BoundaryProgram {
+    #[must_use]
+    pub fn has_editable_module_source(self, cwd: &str, file: &str) -> bool {
+        self.0
+            .get_source_file(&resolve_against_cwd(cwd, file))
+            .is_some_and(|sf| !sf.is_declaration_file() && is_project_source_file(self.0, sf))
+    }
+
+    /// Reports whether an edit preserved the compiler options and the project's
+    /// membership and ownership of files used to classify module targets.
+    #[must_use]
+    pub fn has_same_module_resolution_layout(self, other: Self) -> bool {
+        if std::ptr::eq(self.0, other.0) {
+            return true;
+        }
+        let old_files = self.0.get_source_files();
+        let new_files = other.0.get_source_files();
+        self.0.options().get() == other.0.options().get()
+            && old_files.len() == new_files.len()
+            && old_files.iter().zip(new_files).all(|(&old, &new)| {
+                old.file_name() == new.file_name()
+                    && is_project_source_file(self.0, old) == is_project_source_file(other.0, new)
+            })
+    }
+
     #[must_use]
     pub fn module_dependency_file(self, cwd: &str, file: &str) -> Option<BoundarySourceFile> {
         self.0
@@ -206,7 +237,7 @@ impl<'a> ModuleTargetResolver<'a> {
         checker: &mut BoundaryChecker<'_>,
         rel_file: &str,
         file: BoundarySourceFile,
-    ) -> Vec<BoundaryModuleDependency> {
+    ) -> BoundaryModuleDependencies {
         let sf = file.0;
         let mut rows: Vec<_> = reference_dependencies(file)
             .map(|directive| {
@@ -225,6 +256,7 @@ impl<'a> ModuleTargetResolver<'a> {
             .collect();
         let include_jsdoc = is_source_file_js(sf);
         let mut pending = vec![sf.as_node()];
+        let mut require_bindings = Vec::new();
         while let Some(node) = pending.pop() {
             node.for_each_child(&mut |child| {
                 pending.push(child);
@@ -238,7 +270,7 @@ impl<'a> ModuleTargetResolver<'a> {
                     let (is_type_only, bindings) = static_bindings(node, sf, rel_file);
                     (kind, Some(specifier), is_type_only, bindings)
                 } else if let Some((kind, specifier, is_type_only)) =
-                    extended_dependency(checker, file, node)
+                    extended_dependency(checker, file, node, &mut require_bindings)
                 {
                     (kind, specifier, is_type_only, Vec::new())
                 } else {
@@ -262,7 +294,10 @@ impl<'a> ModuleTargetResolver<'a> {
         rows.sort_by_key(|row| (row.location.start, row.location.end, row.kind));
         // The compiler can attach the same authored JSDoc to multiple AST nodes.
         rows.dedup_by_key(|row| (row.location.start, row.location.end, row.kind));
-        rows
+        BoundaryModuleDependencies {
+            rows: Arc::new(rows),
+            require_bindings,
+        }
     }
 
     fn build_dependency(
@@ -283,13 +318,9 @@ impl<'a> ModuleTargetResolver<'a> {
             DependencySource::Ast { outer, .. } => Some(BoundaryNode(outer)),
             DependencySource::Reference(_) => None,
         };
-        let (resolution, target_evidence) = self.resolve_module_dependency(
-            checker,
-            file,
-            kind,
-            source,
-            specifier_location.as_ref().unwrap_or(&location),
-        );
+        let at = specifier_location.as_ref().unwrap_or(&location);
+        let ((resolution, target_evidence), ambient_specifier) =
+            self.resolve_dependency_target(checker, file, kind, source, at);
         let mut evidence = vec![EvidenceItem::simple(
             "source",
             source_snippet(&slice_source_text(file.0, location.start, location.end)),
@@ -307,43 +338,83 @@ impl<'a> ModuleTargetResolver<'a> {
             resolution,
             evidence,
             source,
+            ambient_specifier,
         }
     }
 
-    /// Revalidates cached deps for a reused AST against the new compiler resolutions.
-    /// Returns changed rows only when any immediate target or gap differs.
+    /// Revalidates a reused AST against the new project scope and compiler resolutions.
+    /// Returns whether any dependency, immediate target, or gap changed.
     #[must_use]
     pub fn refresh_module_dependencies(
         &self,
         checker: &mut BoundaryChecker<'_>,
+        rel_file: &str,
         file: BoundarySourceFile,
-        cached: &[BoundaryModuleDependency],
-    ) -> Option<Vec<BoundaryModuleDependency>> {
-        let mut changed = None;
-        for (index, row) in cached.iter().enumerate() {
+        cached: &mut BoundaryModuleDependencies,
+        refresh_paths: bool,
+    ) -> bool {
+        if cached
+            .require_bindings
+            .iter()
+            .any(|binding| !binding.is_current(checker, file))
+        {
+            *cached = self.collect_module_dependencies(checker, rel_file, file);
+            return true;
+        }
+        let mut changed = false;
+        for index in 0..cached.rows.len() {
+            let row = &cached.rows[index];
             let at = row.specifier_location.as_ref().unwrap_or(&row.location);
-            let (resolution, target) =
-                self.resolve_module_dependency(checker, file, row.kind, row.source, at);
-            if resolution != row.resolution || target.as_ref() != row.evidence.get(1) {
-                let updated = &mut changed.get_or_insert_with(|| cached.to_vec())[index];
+            let ((resolution, target), ambient_specifier) = if refresh_paths {
+                self.resolve_dependency_target(checker, file, row.kind, row.source, at)
+            } else if let Some(specifier) = row.ambient_specifier {
+                (
+                    self.resolve_ambient_dependency(checker, specifier, at),
+                    Some(specifier),
+                )
+            } else {
+                continue;
+            };
+            let row_changed =
+                resolution != row.resolution || target.as_ref() != row.evidence.get(1);
+            if row_changed || ambient_specifier != row.ambient_specifier {
+                let updated = &mut Arc::make_mut(&mut cached.rows)[index];
                 updated.resolution = resolution;
                 updated.evidence.truncate(1);
                 updated.evidence.extend(target);
+                updated.ambient_specifier = ambient_specifier;
+                changed |= row_changed;
             }
         }
         changed
     }
 
-    fn resolve_module_dependency(
+    fn resolve_dependency_target(
         &self,
         checker: &mut BoundaryChecker<'_>,
         file: BoundarySourceFile,
         kind: ModuleDependencyKind,
         source: DependencySource,
         at: &DiagnosticLocation,
-    ) -> (ModuleDependencyResolution, Option<EvidenceItem>) {
+    ) -> (DependencyTarget, Option<P<Node>>) {
+        match self.resolve_physical_dependency(file, kind, source, at) {
+            Ok(target) => (target, None),
+            Err(specifier) => (
+                self.resolve_ambient_dependency(checker, specifier, at),
+                Some(specifier),
+            ),
+        }
+    }
+
+    fn resolve_physical_dependency(
+        &self,
+        file: BoundarySourceFile,
+        kind: ModuleDependencyKind,
+        source: DependencySource,
+        at: &DiagnosticLocation,
+    ) -> Result<DependencyTarget, P<Node>> {
         let Some(text) = source.text() else {
-            return (
+            return Ok((
                 gap(
                     "dynamic-module-specifier",
                     "Module specifier is not a static string.".into(),
@@ -351,7 +422,7 @@ impl<'a> ModuleTargetResolver<'a> {
                     at,
                 ),
                 None,
-            );
+            ));
         };
         let program = BoundaryProgram(self.program);
         let DependencySource::Ast {
@@ -363,31 +434,32 @@ impl<'a> ModuleTargetResolver<'a> {
                 && let Some((target, package_name)) =
                     resolve_reference_dependency(program, file, &directive)
             {
-                return self.classify(&target, package_name, at);
+                return Ok(self.classify(&target, package_name, at, None));
             }
-            return (unresolved_module(text, at), None);
+            return Ok((unresolved_module(text, at), None));
         };
-        if matches!(
-            kind,
-            ModuleDependencyKind::DynamicImport
-                | ModuleDependencyKind::Require
-                | ModuleDependencyKind::ModuleResolve
-        ) {
-            if let Some((target, package_name)) =
-                resolve_call_module(program, file, kind, outer, specifier)
-            {
-                return self.classify(&target, package_name, at);
+        if let Some(mode) = call_resolution_mode(program, file, kind, outer, specifier) {
+            if let Some((target, package_name)) = resolve_call_module(program, file, text, mode) {
+                return Ok(self.classify(&target, package_name, at, Some((file, text, mode))));
             }
         } else if let Some(resolved) = self
             .program
             .get_resolved_module_from_module_specifier(file.0, specifier)
             .filter(|resolved| resolved.is_resolved())
         {
-            let package_name = (!resolved.package_id.name.is_empty())
-                .then(|| resolved.package_id.name.to_string());
-            return self.classify(resolved.resolved_file_name, package_name, at);
+            let (target, package_name) = module_target(&resolved);
+            let mode = self.program.get_mode_for_usage_location(file.0, specifier);
+            return Ok(self.classify(&target, package_name, at, Some((file, text, mode))));
         }
+        Err(specifier)
+    }
 
+    fn resolve_ambient_dependency(
+        &self,
+        checker: &mut BoundaryChecker<'_>,
+        specifier: P<Node>,
+        at: &DiagnosticLocation,
+    ) -> DependencyTarget {
         // Ambient modules such as `node:fs` may have a declaration but no physical module resolution.
         if let Some(symbol) = checker
             .0
@@ -396,12 +468,10 @@ impl<'a> ModuleTargetResolver<'a> {
                 .declarations()
                 .iter()
                 .find_map(|&node| get_source_file_of_node(node))
-            && (self.program.is_source_file_default_library(sf.path())
-                || !is_first_party_workspace_path(self.cwd, sf.file_name()))
         {
-            return self.classify(sf.file_name(), None, at);
+            return self.classify(sf.file_name(), None, at, None);
         }
-        (unresolved_module(text, at), None)
+        (unresolved_module(specifier.text(), at), None)
     }
 
     fn classify(
@@ -409,6 +479,7 @@ impl<'a> ModuleTargetResolver<'a> {
         file_name: &str,
         package_name: Option<String>,
         at: &DiagnosticLocation,
+        import: Option<(BoundarySourceFile, &str, ModuleKind)>,
     ) -> (ModuleDependencyResolution, Option<EvidenceItem>) {
         let sf = self.program.get_source_file(file_name);
         let is_default_library =
@@ -432,13 +503,18 @@ impl<'a> ModuleTargetResolver<'a> {
         }
         if !is_declaration {
             let in_current_project = sf.is_some_and(|sf| is_project_source_file(self.program, sf));
-            let resolution_source = sf.map_or(FirstPartyResolutionSource::CurrentProject, |sf| {
-                classify_first_party_source(
-                    self.program,
-                    sf,
-                    package_name.is_some() && !in_current_project,
-                )
-            });
+            let resolution_source =
+                if sf.is_some_and(|sf| self.program.is_source_from_project_reference(sf.path())) {
+                    FirstPartyResolutionSource::ProjectReference
+                } else if !in_current_project
+                    && import.is_some_and(|(file, specifier, mode)| {
+                        self.uses_custom_conditions(file, specifier, mode, file_name)
+                    })
+                {
+                    FirstPartyResolutionSource::CustomConditions
+                } else {
+                    FirstPartyResolutionSource::CurrentProject
+                };
             let package_name = package_name.or_else(|| {
                 (!in_current_project)
                     .then(|| package_name_from_manifest(self.program, file_name))
@@ -478,16 +554,35 @@ impl<'a> ModuleTargetResolver<'a> {
         )
     }
 
+    fn uses_custom_conditions(
+        &self,
+        file: BoundarySourceFile,
+        specifier: &str,
+        mode: ModuleKind,
+        target: &str,
+    ) -> bool {
+        if tspath::is_external_module_name_relative(specifier)
+            || self
+                .program
+                .options()
+                .custom_conditions
+                .as_deref()
+                .is_none_or(<[_]>::is_empty)
+        {
+            return false;
+        }
+        // A package can use a default export even in a project with custom conditions.
+        // Compare with the same lookup without those conditions to identify their effect.
+        resolve_module_path(BoundaryProgram(self.program), file, specifier, mode, false)
+            .is_none_or(|(path, _)| path != target)
+    }
+
     fn declaration_map_entry(&self, file_name: &str) -> Option<String> {
-        let mapper =
-            self.sourcemaps
-                .get_or_load(self.program, &self.workspace_programs, file_name)?;
-        let source = mapper
-            .get_source_position(&DocumentPosition {
-                file_name: file_name.to_string(),
-                pos: 0,
-            })?
-            .file_name;
+        let source = self.sourcemaps.declaration_entry_source(
+            self.program,
+            &self.workspace_programs,
+            file_name,
+        )?;
         (!tspath::is_declaration_file_name(&source)
             && is_first_party_workspace_path(self.cwd, &source)
             && self.program.host().fs().file_exists(&source))

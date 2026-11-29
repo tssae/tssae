@@ -10,14 +10,26 @@ use tsrs_vfs::FS;
 use crate::boundary::{BoundaryChecker, BoundaryProgram, BoundarySourceFile};
 use crate::module_dependencies::ModuleDependencyKind;
 
+pub struct RequireBinding {
+    identifier: P<Node>,
+    unshadowed: bool,
+}
+
+impl RequireBinding {
+    pub fn is_current(&self, checker: &mut BoundaryChecker<'_>, sf: BoundarySourceFile) -> bool {
+        self.unshadowed == is_unshadowed_require(checker, sf, self.identifier)
+    }
+}
+
 pub fn extended_dependency(
     checker: &mut BoundaryChecker<'_>,
     sf: BoundarySourceFile,
     node: P<Node>,
+    require_bindings: &mut Vec<RequireBinding>,
 ) -> Option<(ModuleDependencyKind, Option<P<Node>>, bool)> {
     match node.kind() {
         Kind::CallExpression => Some((
-            call_dependency_kind(checker, sf, node)?,
+            call_dependency_kind(checker, sf, node, require_bindings)?,
             node.arguments().first().copied(),
             false,
         )),
@@ -48,11 +60,12 @@ fn call_dependency_kind(
     checker: &mut BoundaryChecker<'_>,
     sf: BoundarySourceFile,
     node: P<Node>,
+    require_bindings: &mut Vec<RequireBinding>,
 ) -> Option<ModuleDependencyKind> {
     let callee = skip_parentheses(node.as_call_expression().expression());
     let kind = match callee.kind() {
         Kind::ImportKeyword => ModuleDependencyKind::DynamicImport,
-        Kind::Identifier if is_unshadowed_require(checker, sf, callee) => {
+        Kind::Identifier if record_require_binding(checker, sf, callee, require_bindings) => {
             ModuleDependencyKind::Require
         }
         Kind::PropertyAccessExpression => {
@@ -61,7 +74,9 @@ fn call_dependency_kind(
                 return None;
             }
             let receiver = skip_parentheses(property.expression());
-            if !is_import_meta(receiver) && !is_unshadowed_require(checker, sf, receiver) {
+            if !is_import_meta(receiver)
+                && !record_require_binding(checker, sf, receiver, require_bindings)
+            {
                 return None;
             }
             ModuleDependencyKind::ModuleResolve
@@ -71,24 +86,40 @@ fn call_dependency_kind(
     Some(kind)
 }
 
+fn record_require_binding(
+    checker: &mut BoundaryChecker<'_>,
+    sf: BoundarySourceFile,
+    node: P<Node>,
+    bindings: &mut Vec<RequireBinding>,
+) -> bool {
+    if node.kind() != Kind::Identifier || node.text() != "require" {
+        return false;
+    }
+    let unshadowed = is_unshadowed_require(checker, sf, node);
+    // A shadowed call must remain tracked so a later snapshot can expose it.
+    bindings.push(RequireBinding {
+        identifier: node,
+        unshadowed,
+    });
+    unshadowed
+}
+
 fn is_unshadowed_require(
     checker: &mut BoundaryChecker<'_>,
     sf: BoundarySourceFile,
     node: P<Node>,
 ) -> bool {
-    node.kind() == Kind::Identifier
-        && node.text() == "require"
-        && checker
-            .0
-            .resolve_name_exported("require", node, SymbolFlags::Value, false)
-            .is_none_or(|symbol| {
-                // Node's intrinsic or ambient global declaration is a loader. A
-                // value declaration in the source file or a runtime global shadows it.
-                !symbol.declarations().iter().copied().any(|decl| {
-                    get_source_file_of_node(decl) == Some(sf.0)
-                        || !decl.flags().intersects(NodeFlags::Ambient)
-                })
+    checker
+        .0
+        .resolve_name_exported("require", node, SymbolFlags::Value, false)
+        .is_none_or(|symbol| {
+            // Node's intrinsic or ambient global declaration is a loader. A
+            // value declaration in the source file or a runtime global shadows it.
+            !symbol.declarations().iter().copied().any(|decl| {
+                get_source_file_of_node(decl) == Some(sf.0)
+                    || !decl.flags().intersects(NodeFlags::Ambient)
             })
+        })
 }
 
 struct CompilerResolutionHost<'a>(&'a dyn CompilerHost);
@@ -103,16 +134,14 @@ impl ResolutionHost for CompilerResolutionHost<'_> {
     }
 }
 
-/// Resolves a call using its import or require mode, reusing the Program's lookup when available.
-/// The caller has already established that the first argument is a static string.
-pub fn resolve_call_module(
+pub fn call_resolution_mode(
     program: BoundaryProgram,
     sf: BoundarySourceFile,
     kind: ModuleDependencyKind,
     outer: P<Node>,
     specifier: P<Node>,
-) -> Option<(String, Option<String>)> {
-    let mode = match kind {
+) -> Option<ModuleKind> {
+    Some(match kind {
         ModuleDependencyKind::DynamicImport => {
             program.0.get_mode_for_usage_location(sf.0, specifier)
         }
@@ -127,26 +156,52 @@ pub fn resolve_call_module(
             }
         }
         _ => return None,
-    };
+    })
+}
+
+/// Resolves a call using its import or require mode, reusing the Program's lookup when available.
+pub fn resolve_call_module(
+    program: BoundaryProgram,
+    sf: BoundarySourceFile,
+    specifier: &str,
+    mode: ModuleKind,
+) -> Option<(String, Option<String>)> {
     if let Some(target) = program
         .0
-        .get_resolved_module(sf.0, specifier.text(), mode)
+        .get_resolved_module(sf.0, specifier, mode)
         .filter(|target| target.is_resolved())
     {
         return Some(module_target(&target));
     }
+    resolve_module_path(program, sf, specifier, mode, true)
+}
+
+pub fn resolve_module_path(
+    program: BoundaryProgram,
+    sf: BoundarySourceFile,
+    specifier: &str,
+    mode: ModuleKind,
+    use_custom_conditions: bool,
+) -> Option<(String, Option<String>)> {
     let host = CompilerResolutionHost(program.0.host().as_ref());
     // This resolver owns its caches and returns only owned path and package names.
     let arena = Region::new_scratch(0);
     let _scope = arena.enter();
-    let resolver = new_resolver(ResolverOptions::new(&host, program.0.options()));
+    let options = if use_custom_conditions {
+        program.0.options()
+    } else {
+        let mut options = program.0.options().get().clone();
+        options.custom_conditions = None;
+        P::new(options)
+    };
+    let resolver = new_resolver(ResolverOptions::new(&host, options));
     let (target, _) = resolver
-        .resolve_module_name(specifier.text(), sf.0.file_name(), mode, None)
+        .resolve_module_name(specifier, sf.0.file_name(), mode, None)
         .ok()?;
     target.is_resolved().then(|| module_target(&target))
 }
 
-fn module_target(target: &tsrs_module::ResolvedModule) -> (String, Option<String>) {
+pub fn module_target(target: &tsrs_module::ResolvedModule) -> (String, Option<String>) {
     let package = target.package_id.name;
     (
         target.resolved_file_name.to_owned(),

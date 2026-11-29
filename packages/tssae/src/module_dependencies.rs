@@ -1,14 +1,14 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 use serde::Serialize;
 use tssae_common::{DiagnosticLocation, EvidenceItem};
 use tssae_tsrs_boundary::module_dependencies::{
-    BoundaryModuleDependency, ModuleDependencyKind, ModuleDependencyResolution,
+    BoundaryModuleDependencies, ModuleDependencyKind, ModuleDependencyResolution,
     ModuleTargetResolver,
 };
 use tssae_tsrs_boundary::{
-    BoundaryChecker, BoundaryProgram, BoundaryProjectId, BoundarySnapshotData, BoundarySourceFile,
+    BoundaryChecker, BoundaryProgram, BoundarySourceFile, OpenedProjectsSnapshot,
 };
 
 use crate::serve::SnapshotState;
@@ -17,26 +17,55 @@ pub type ModuleDependenciesCache = FxHashMap<String, FxHashMap<String, CachedMod
 
 pub struct CachedModuleDependencyFile {
     source_file: BoundarySourceFile,
-    rows: Arc<Vec<BoundaryModuleDependency>>,
+    dependencies: BoundaryModuleDependencies,
     needs_refresh: bool,
+    refresh_paths: bool,
 }
 
 pub fn inherit_module_dependencies_cache(
-    mut cache: ModuleDependenciesCache,
-    cwd: &str,
-    projects: &BTreeMap<String, BoundaryProjectId>,
-    snapshot: &BoundarySnapshotData,
+    old: SnapshotState,
+    updated: &OpenedProjectsSnapshot,
+    changed: &[String],
+    topology_changed: bool,
 ) -> ModuleDependenciesCache {
+    if old.module_dependencies_cache.is_empty() {
+        return old.module_dependencies_cache;
+    }
+    let old_programs = old.workspace_programs();
+    // File additions, removals, configuration, and metadata can change lookup
+    // results even when the importing file's AST survives the update.
+    let refresh_paths = topology_changed
+        || changed.iter().any(|file| {
+            !old_programs
+                .iter()
+                .any(|program| program.has_editable_module_source(&old.cwd, file))
+        })
+        || old.project_ids.len() != updated.project_ids.len()
+        || updated.project_ids.iter().any(|(id, new)| {
+            let old_program = old
+                .project_ids
+                .get(id)
+                .and_then(|old_id| old.snapshot_data.get_program(old_id).ok());
+            let new_program = updated.snapshot_data.get_program(new).ok();
+            !old_program
+                .zip(new_program)
+                .is_some_and(|(old, new)| old.has_same_module_resolution_layout(new))
+        });
+
+    let mut cache = old.module_dependencies_cache;
     cache.retain(|project_id, files| {
-        let Some(program) = projects
+        let Some(program) = updated
+            .project_ids
             .get(project_id)
-            .and_then(|project| snapshot.get_program(project).ok())
+            .and_then(|project| updated.snapshot_data.get_program(project).ok())
         else {
             return false;
         };
         files.retain(|file, cached| {
             cached.needs_refresh = true;
-            program.module_dependency_file(cwd, file) == Some(cached.source_file)
+            // An entry may be carried through multiple updates before it is queried.
+            cached.refresh_paths |= refresh_paths;
+            program.module_dependency_file(&old.cwd, file) == Some(cached.source_file)
         });
         !files.is_empty()
     });
@@ -97,24 +126,25 @@ pub fn run_module_dependencies(
                 reused = false;
                 CachedModuleDependencyFile {
                     source_file,
-                    rows: Arc::new(resolver.collect_module_dependencies(
-                        checker,
-                        &file,
-                        source_file,
-                    )),
+                    dependencies: resolver.collect_module_dependencies(checker, &file, source_file),
                     needs_refresh: false,
+                    refresh_paths: false,
                 }
             });
         if cached.needs_refresh {
-            if let Some(updated) =
-                resolver.refresh_module_dependencies(checker, source_file, &cached.rows)
-            {
-                cached.rows = Arc::new(updated);
+            if resolver.refresh_module_dependencies(
+                checker,
+                &file,
+                source_file,
+                &mut cached.dependencies,
+                cached.refresh_paths,
+            ) {
                 reused = false;
             }
             cached.needs_refresh = false;
+            cached.refresh_paths = false;
         }
-        let dependencies = Arc::clone(&cached.rows);
+        let dependencies = Arc::clone(&cached.dependencies.rows);
         for dep in dependencies
             .iter()
             .filter(|dep| kinds.is_none_or(|kinds| kinds.contains(&dep.kind)))

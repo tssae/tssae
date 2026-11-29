@@ -16,8 +16,9 @@ use tsrs_core::{P, tspath};
 use tsrs_module::packagejson::{InfoCacheEntry, JSONValueType};
 use tsrs_scanner::get_token_pos_of_node;
 use tsrs_sourcemap::{
-    DocumentPosition, DocumentPositionMapper, ECMALineInfo, Host as SourceMapHost,
-    create_ecma_line_info, get_document_position_mapper,
+    DocumentPosition, DocumentPositionMapper, ECMALineInfo, Host as SourceMapHost, RawSourceMap,
+    base64_std_decode_string, create_ecma_line_info, get_document_position_mapper,
+    try_get_source_mapping_url, try_parse_base64_url,
 };
 use tssae_common::{DeclarationIdentity, DiagnosticLocation, EvidenceItem, GapItem, UnknownReason};
 
@@ -198,6 +199,7 @@ pub fn collect_resolved_packages_for_program(
 #[derive(Default, Clone)]
 pub struct SourceMapCache {
     mappers: Arc<Mutex<FxHashMap<String, Option<Arc<DocumentPositionMapper>>>>>,
+    empty_map_sources: Arc<Mutex<FxHashMap<String, Option<String>>>>,
 }
 
 impl SourceMapCache {
@@ -223,6 +225,78 @@ impl SourceMapCache {
         }
         loaded
     }
+
+    pub(crate) fn declaration_entry_source(
+        &self,
+        program: &'static Program,
+        workspace_programs: &[&'static Program],
+        generated_file_name: &str,
+    ) -> Option<String> {
+        if let Some(mapper) = self.get_or_load(program, workspace_programs, generated_file_name) {
+            return mapper
+                .get_source_position(&DocumentPosition {
+                    file_name: generated_file_name.to_owned(),
+                    pos: 0,
+                })
+                .map(|position| position.file_name);
+        }
+
+        let key = normalize_path(generated_file_name);
+        if let Ok(guard) = self.empty_map_sources.lock()
+            && let Some(cached) = guard.get(&key)
+        {
+            return cached.clone();
+        }
+        let host = FacadeSourceMapHost::new(program, workspace_programs);
+        let source = empty_declaration_map_source(&host, generated_file_name);
+        if let Ok(mut guard) = self.empty_map_sources.lock() {
+            guard.insert(key, source.clone());
+        }
+        source
+    }
+}
+
+// A side-effect module can emit only `export {};` with a declaration map
+// naming its original source and no mapped positions.
+fn empty_declaration_map_source(
+    host: &FacadeSourceMapHost<'_>,
+    generated_file_name: &str,
+) -> Option<String> {
+    let line_info = host.get_ecma_line_info(generated_file_name);
+    let url = try_get_source_mapping_url(line_info.as_deref());
+    let directory = tspath::get_directory_path(generated_file_name);
+    let map_path = tspath::get_normalized_absolute_path(&url, &directory);
+    let (base64, is_data_url) = try_parse_base64_url(&url);
+    let (contents, map_directory) = if !base64.is_empty() {
+        (
+            String::from_utf8(base64_std_decode_string(base64)?).ok()?,
+            directory,
+        )
+    } else if !is_data_url
+        && !url.is_empty()
+        && let Some(contents) = host.read_file(&map_path)
+    {
+        (contents, tspath::get_directory_path(&map_path))
+    } else {
+        (
+            host.read_file(&format!("{generated_file_name}.map"))?,
+            directory,
+        )
+    };
+    let raw = tsrs_core::json::unmarshal(&contents).ok()?;
+    let tsrs_core::json::Value::Object(fields) = &raw else {
+        return None;
+    };
+    if !matches!(fields.get("mappings"), Some(tsrs_core::json::Value::String(mappings)) if mappings.is_empty())
+    {
+        return None;
+    }
+    let map = RawSourceMap::from_json(&raw).ok()?;
+    let [source] = map.sources.as_slice() else {
+        return None;
+    };
+    (map.version == 3 && !map.file.is_empty() && !source.is_empty())
+        .then(|| tspath::resolve_path(&map_directory, &[&map.source_root, source]))
 }
 
 struct FacadeSourceMapHost<'a> {

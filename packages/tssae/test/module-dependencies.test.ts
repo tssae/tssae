@@ -388,28 +388,60 @@ void it("distinguishes a first-party ambient declaration from a missing module",
   await withTempHost(
     {
       files: {
-        "tsconfig.json":
-          '{"compilerOptions":{"types":[]},"files":["entry.ts","ambient.d.ts"]}',
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: {
+            module: "ESNext",
+            moduleResolution: "Bundler",
+            moduleDetection: "legacy",
+            types: [],
+          },
+          files: ["entry.ts", "ambient.d.ts", "globals.ts"],
+        }),
         "entry.ts": 'import "present-virtual";\nimport "absent-virtual";',
         "ambient.d.ts": 'declare module "present-virtual" {}',
+        "globals.ts": "const unrelated = 1;",
       },
     },
     async (host) => {
       const session = await openProject({ cwd: host.rootDir });
       try {
-        const rows = await session
-          .project()
-          .moduleDependencies({ files: ["entry.ts"] });
-        assert.deepEqual(
-          rows.map((row) => {
+        const read = async () =>
+          (
+            await session.project().moduleDependencies({ files: ["entry.ts"] })
+          ).map((row) => {
             assert.equal(row.status, "inconclusive");
-            return [row.specifier, row.gaps[0]?.kind, row.declarationFile];
-          }),
-          [
-            ["present-virtual", "missing-first-party-source", "ambient.d.ts"],
-            ["absent-virtual", "unresolved-module", null],
-          ],
+            return [
+              row.specifier,
+              row.gaps[0]?.kind,
+              row.declarationFile,
+              row.evidence[1]?.at?.file ?? null,
+            ];
+          });
+        const declaration = [
+          "present-virtual",
+          "missing-first-party-source",
+          "ambient.d.ts",
+          "ambient.d.ts",
+        ];
+        assert.deepEqual(await read(), [
+          declaration,
+          ["absent-virtual", "unresolved-module", null, null],
+        ]);
+
+        host.writeText(
+          "globals.ts",
+          'declare module "absent-virtual" { export const value: number; }',
         );
+        await session.update({ changed: ["globals.ts"] });
+        assert.deepEqual(await read(), [
+          declaration,
+          [
+            "absent-virtual",
+            "missing-first-party-source",
+            "globals.ts",
+            "globals.ts",
+          ],
+        ]);
       } finally {
         await session.close();
       }

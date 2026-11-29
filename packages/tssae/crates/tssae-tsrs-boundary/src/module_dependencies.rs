@@ -466,7 +466,7 @@ impl<'a> ModuleTargetResolver<'a> {
         if let Some(symbol) = checker
             .0
             .resolve_external_module_name_exported(specifier, None)
-            && let Some(sf) = symbol
+            && let Some((declaration, sf)) = symbol
                 .declarations()
                 .iter()
                 .copied()
@@ -474,9 +474,25 @@ impl<'a> ModuleTargetResolver<'a> {
                     is_module_with_string_literal_name(node)
                         && !is_external_module_augmentation(node)
                 })
-                .find_map(get_source_file_of_node)
+                .find_map(|node| get_source_file_of_node(node).map(|sf| (node, sf)))
         {
-            return self.classify(sf.file_name(), None, at, None);
+            let file_name = sf.file_name();
+            let declaration_file = relative_to_cwd(self.cwd, file_name);
+            let (resolution, mut evidence) = if !sf.is_declaration_file()
+                && !self.program.is_source_file_default_library(sf.path())
+                && is_first_party_workspace_path(self.cwd, file_name)
+            {
+                // A script can declare a virtual module without implementing it.
+                missing_first_party_source(&declaration_file, at)
+            } else {
+                self.classify(file_name, None, at, None)
+            };
+            if !matches!(&resolution, ModuleDependencyResolution::Resolved { .. })
+                && let Some(evidence) = &mut evidence
+            {
+                evidence.at = Some(node_location(sf, &declaration_file, declaration));
+            }
+            return (resolution, evidence);
         }
         (unresolved_module(specifier.text(), at), None)
     }
@@ -550,15 +566,7 @@ impl<'a> ModuleTargetResolver<'a> {
                 Some(target_file),
             );
         }
-        (
-            gap(
-                "missing-first-party-source",
-                format!("No first-party source mapping was found for '{target_file}'."),
-                Some(target_file.clone()),
-                at,
-            ),
-            Some(target_evidence("First-party declaration", &target_file)),
-        )
+        missing_first_party_source(&target_file, at)
     }
 
     fn uses_custom_conditions(
@@ -628,6 +636,18 @@ fn unresolved_module(text: &str, at: &DiagnosticLocation) -> ModuleDependencyRes
         format!("Module specifier '{text}' could not be resolved."),
         None,
         at,
+    )
+}
+
+fn missing_first_party_source(target_file: &str, at: &DiagnosticLocation) -> DependencyTarget {
+    (
+        gap(
+            "missing-first-party-source",
+            format!("No first-party source mapping was found for '{target_file}'."),
+            Some(target_file.to_owned()),
+            at,
+        ),
+        Some(target_evidence("First-party declaration", target_file)),
     )
 }
 

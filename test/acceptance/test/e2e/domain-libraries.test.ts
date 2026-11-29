@@ -1,12 +1,5 @@
 import assert from "node:assert/strict";
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-} from "node:fs";
+import { mkdtempSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -55,17 +48,25 @@ function prepareMultiPackageHost(hostDir: string): void {
 
 function readDeclaredWorkspaceManifests(): readonly {
   readonly name: string;
-  readonly private?: boolean;
+  readonly version: string;
+  readonly private: boolean;
 }[] {
   return WORKSPACE_PACKAGE_SPECIFIERS.map((pkgName) => {
     const manifestPath = acceptanceRequire.resolve(`${pkgName}/package.json`);
-    const parsed = JSON.parse(readFileSync(manifestPath, "utf8")) as {
-      readonly name: string;
-      readonly private?: boolean;
-    };
+    const parsed: unknown = JSON.parse(readFileSync(manifestPath, "utf8"));
+    assert.ok(
+      typeof parsed === "object" &&
+        parsed !== null &&
+        "name" in parsed &&
+        typeof parsed.name === "string" &&
+        "version" in parsed &&
+        typeof parsed.version === "string",
+      `Missing name or version in ${manifestPath}`,
+    );
     return {
       name: parsed.name,
-      ...(parsed.private !== undefined ? { private: parsed.private } : {}),
+      version: parsed.version,
+      private: "private" in parsed && parsed.private === true,
     };
   });
 }
@@ -622,41 +623,30 @@ try {
 }
 `;
 
-void test("installs candidate tssae, @tssae/zod, and @tssae/drizzle tarballs independently or together in isolated hosts", async (t) => {
+void test("installs candidate tssae with @tssae/zod and @tssae/drizzle separately or together in isolated hosts", async (t) => {
   const manifests = readDeclaredWorkspaceManifests();
   const publishableNames = manifests
-    .filter((m) => m.private !== true)
+    .filter((m) => !m.private)
     .map((m) => m.name)
     .toSorted();
   assert.deepEqual(publishableNames, ["@tssae/drizzle", "@tssae/zod", "tssae"]);
 
-  const sharedStoreDir = mkdtempSync(join(tmpdir(), "tssae-official-store-"));
-  mkdirSync(sharedStoreDir, { recursive: true });
+  const domainPackageNames: readonly string[] = [
+    "@tssae/zod",
+    "@tssae/drizzle",
+  ];
   const bundle = await packWorkspaceArtifacts({
-    additionalPackages: ["@tssae/zod", "@tssae/drizzle"],
+    additionalPackages: domainPackageNames,
+    publishedFallbackVersions: Object.fromEntries(
+      manifests
+        .filter((manifest) => domainPackageNames.includes(manifest.name))
+        .map((manifest) => [manifest.name, manifest.version]),
+    ),
   });
+  t.after(() => bundle.dispose());
+  const sharedStoreDir = mkdtempSync(join(tmpdir(), "tssae-official-store-"));
 
   try {
-    const publishPlanPath = join(bundle.packDir, "publish-plan.json");
-    if (existsSync(publishPlanPath)) {
-      const planJson = JSON.parse(readFileSync(publishPlanPath, "utf8")) as {
-        readonly plan: readonly (readonly {
-          readonly kind: string;
-          readonly name?: string;
-        }[])[];
-      };
-      const plannedPublishNames = planJson.plan
-        .flat()
-        .filter((entry) => entry.kind === "publish" && entry.name !== undefined)
-        .map((entry) => entry.name!)
-        .toSorted();
-      assert.deepEqual(plannedPublishNames, [
-        "@tssae/drizzle",
-        "@tssae/zod",
-        "tssae",
-      ]);
-    }
-
     const tssaeArtifact = bundle.artifacts.find((a) => a.name === "tssae");
     const zodArtifact = bundle.artifacts.find((a) => a.name === "@tssae/zod");
     const drizzleArtifact = bundle.artifacts.find(
@@ -677,12 +667,13 @@ void test("installs candidate tssae, @tssae/zod, and @tssae/drizzle tarballs ind
       });
     }
 
+    const workspaceTssaeRange = `^${tssaeArtifact.version}`;
     assert.deepEqual(zodArtifact.manifest.dependencies, {
-      tssae: "^0.2.0",
+      tssae: zodArtifact.publishedFromNpm ? "^0.2.0" : workspaceTssaeRange,
     });
     assert.deepEqual(drizzleArtifact.manifest.dependencies, {
       "@tssae/zod": "^0.1.0",
-      tssae: "^0.2.0",
+      tssae: drizzleArtifact.publishedFromNpm ? "^0.2.0" : workspaceTssaeRange,
     });
 
     for (const artifact of [zodArtifact, drizzleArtifact]) {
@@ -859,7 +850,6 @@ void test("installs candidate tssae, @tssae/zod, and @tssae/drizzle tarballs ind
       },
     );
   } finally {
-    bundle.dispose();
     rmSync(sharedStoreDir, { recursive: true, force: true });
   }
 });

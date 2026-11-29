@@ -13,6 +13,7 @@ import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 const maxTarBufferBytes = 64 * 1024 * 1024;
+const npmRegistryUrl = "https://registry.npmjs.org/";
 
 export const CORE_TSSAE_PACKAGES: readonly string[] = ["tssae"];
 
@@ -26,6 +27,7 @@ export type PackedArtifact = {
   readonly integrity: string;
   readonly manifest: Record<string, unknown>;
   readonly binarySha256?: string;
+  readonly publishedFromNpm?: true;
 };
 
 export type PackedArtifactBundle = {
@@ -39,38 +41,46 @@ export type PackWorkspaceArtifactsOptions = {
   readonly additionalPackages?: readonly string[];
   readonly packDir?: string;
   readonly fromPackDir?: string;
+  /** Exact npm versions to install alongside a publish plan that omits these packages. */
+  readonly publishedFallbackVersions?: Readonly<Record<string, string>>;
   readonly cwd?: string;
 };
 
-type PnpmPackJson = {
+type PackJson = {
   readonly name: string;
   readonly version: string;
   readonly filename: string;
+  readonly integrity?: string;
 };
 
 type PrepackedEntry = {
   readonly tarballPath: string;
   readonly expectedIntegrity?: string;
+  readonly expectedVersion?: string;
 };
 
-function parsePackOutput(stdout: string): PnpmPackJson {
+function parsePackOutput(stdout: string): PackJson {
   const parsed: unknown = JSON.parse(stdout);
+  const item: unknown = Array.isArray(parsed) ? parsed[0] : parsed;
   if (
-    typeof parsed !== "object" ||
-    parsed === null ||
-    !("name" in parsed) ||
-    !("version" in parsed) ||
-    !("filename" in parsed) ||
-    typeof parsed.name !== "string" ||
-    typeof parsed.version !== "string" ||
-    typeof parsed.filename !== "string"
+    typeof item !== "object" ||
+    item === null ||
+    !("name" in item) ||
+    !("version" in item) ||
+    !("filename" in item) ||
+    typeof item.name !== "string" ||
+    typeof item.version !== "string" ||
+    typeof item.filename !== "string"
   ) {
-    throw new Error(`Unexpected pnpm pack --json output: ${stdout}`);
+    throw new Error(`Unexpected pack --json output: ${stdout}`);
   }
   return {
-    name: parsed.name,
-    version: parsed.version,
-    filename: parsed.filename,
+    name: item.name,
+    version: item.version,
+    filename: item.filename,
+    ...("integrity" in item && typeof item.integrity === "string"
+      ? { integrity: item.integrity }
+      : {}),
   };
 }
 
@@ -149,9 +159,10 @@ async function inspectTarballArtifact(
   };
 }
 
-async function discoverPrepackedTarballs(
-  packDir: string,
-): Promise<ReadonlyMap<string, PrepackedEntry>> {
+async function discoverPrepackedTarballs(packDir: string): Promise<{
+  readonly entries: ReadonlyMap<string, PrepackedEntry>;
+  readonly hasPublishPlan: boolean;
+}> {
   const entries = new Map<string, PrepackedEntry>();
   const planPath = join(packDir, "publish-plan.json");
 
@@ -165,36 +176,44 @@ async function discoverPrepackedTarballs(
     ) {
       throw new Error(`Invalid publish-plan.json at ${planPath}`);
     }
-    for (const group of parsed.plan) {
-      if (!Array.isArray(group)) continue;
-      for (const item of group) {
+    const groups: readonly unknown[] = parsed.plan;
+    for (const group of groups) {
+      if (!Array.isArray(group)) {
+        throw new Error(`Invalid publish-plan.json at ${planPath}`);
+      }
+      const groupItems: readonly unknown[] = group;
+      for (const item of groupItems) {
         if (
           typeof item !== "object" ||
           item === null ||
-          item.kind !== "publish" ||
-          typeof item.name !== "string"
+          !("kind" in item) ||
+          item.kind !== "publish"
         ) {
           continue;
         }
-        const tarball = (item as { readonly tarball?: unknown }).tarball;
+        const tarball = "tarball" in item ? item.tarball : undefined;
         if (
-          typeof tarball === "object" &&
-          tarball !== null &&
-          "path" in tarball &&
-          typeof tarball.path === "string"
+          !("name" in item) ||
+          typeof item.name !== "string" ||
+          !("version" in item) ||
+          typeof item.version !== "string" ||
+          typeof tarball !== "object" ||
+          tarball === null ||
+          !("path" in tarball) ||
+          typeof tarball.path !== "string" ||
+          !("integrity" in tarball) ||
+          typeof tarball.integrity !== "string"
         ) {
-          const tarballPath = resolve(packDir, tarball.path);
-          const expectedIntegrity =
-            "integrity" in tarball && typeof tarball.integrity === "string"
-              ? tarball.integrity
-              : undefined;
-          entries.set(item.name, {
-            tarballPath,
-            ...(expectedIntegrity === undefined ? {} : { expectedIntegrity }),
-          });
+          throw new Error(`Invalid publish entry at ${planPath}`);
         }
+        entries.set(item.name, {
+          tarballPath: resolve(packDir, tarball.path),
+          expectedIntegrity: tarball.integrity,
+          expectedVersion: item.version,
+        });
       }
     }
+    return { entries, hasPublishPlan: true };
   }
 
   for (const dir of [join(packDir, "packages"), packDir]) {
@@ -206,10 +225,11 @@ async function discoverPrepackedTarballs(
         tarballPath,
         "package/package.json",
       );
-      const manifestParsed = JSON.parse(manifestRaw.toString("utf8")) as {
-        readonly name?: unknown;
-      };
+      const manifestParsed: unknown = JSON.parse(manifestRaw.toString("utf8"));
       if (
+        typeof manifestParsed === "object" &&
+        manifestParsed !== null &&
+        "name" in manifestParsed &&
         typeof manifestParsed.name === "string" &&
         !entries.has(manifestParsed.name)
       ) {
@@ -218,13 +238,55 @@ async function discoverPrepackedTarballs(
     }
   }
 
-  return entries;
+  return { entries, hasPublishPlan: false };
+}
+
+async function downloadPublishedArtifact(
+  name: string,
+  version: string,
+  directory: string,
+): Promise<PackedArtifact> {
+  const spec = `${name}@${version}`;
+  const scope = name.split("/")[0];
+  const { stdout } = await execFileAsync(
+    "npm",
+    [
+      "pack",
+      spec,
+      "--registry",
+      npmRegistryUrl,
+      ...(scope?.startsWith("@")
+        ? [`--${scope}:registry=${npmRegistryUrl}`]
+        : []),
+      "--pack-destination",
+      directory,
+      "--ignore-scripts",
+      "--json",
+    ],
+    { cwd: directory, encoding: "utf8", maxBuffer: maxTarBufferBytes },
+  );
+  const packed = parsePackOutput(stdout);
+  if (packed.integrity === undefined) {
+    throw new Error(`Missing integrity in npm pack output for ${spec}`);
+  }
+  const artifact = await inspectTarballArtifact(
+    join(directory, packed.filename),
+    packed.integrity,
+  );
+  if (artifact.name !== name || artifact.version !== version) {
+    throw new Error(
+      `npm tarball for ${spec} contains ${artifact.name}@${artifact.version}`,
+    );
+  }
+  return { ...artifact, publishedFromNpm: true };
 }
 
 /**
  * Resolves pre-packed candidate `.tgz` tarballs from `fromPackDir` /
  * `TSSAE_ACCEPTANCE_PACK_DIR` when provided, or packs `tssae` and optional
  * packages into local `.tgz` tarballs with computed digests.
+ * For partial publish plans, downloads explicitly requested released packages
+ * into a separate temporary directory owned by the returned bundle.
  */
 export async function packWorkspaceArtifacts(
   options: PackWorkspaceArtifactsOptions = {},
@@ -248,32 +310,64 @@ export async function packWorkspaceArtifacts(
         `Pre-packed artifact directory does not exist: ${resolvedPackDir}`,
       );
     }
-    const discovered = await discoverPrepackedTarballs(resolvedPackDir);
+    const { entries, hasPublishPlan } =
+      await discoverPrepackedTarballs(resolvedPackDir);
     const artifacts: PackedArtifact[] = [];
-    for (const pkg of packages) {
-      const entry = discovered.get(pkg);
-      if (entry === undefined) {
-        throw new Error(
-          `Pre-packed tarball for ${pkg} not found in ${resolvedPackDir}`,
-        );
-      }
-      if (!existsSync(entry.tarballPath)) {
-        throw new Error(
-          `Pre-packed tarball for ${pkg} missing on disk: ${entry.tarballPath}`,
-        );
-      }
-      artifacts.push(
-        await inspectTarballArtifact(
+    let publishedPackDir: string | undefined;
+    try {
+      for (const pkg of packages) {
+        const entry = entries.get(pkg);
+        if (entry === undefined) {
+          const publishedVersion = options.publishedFallbackVersions?.[pkg];
+          if (!hasPublishPlan || publishedVersion === undefined) {
+            throw new Error(
+              `Pre-packed tarball for ${pkg} not found in ${resolvedPackDir}`,
+            );
+          }
+          publishedPackDir ??= mkdtempSync(join(tmpdir(), "tssae-published-"));
+          artifacts.push(
+            await downloadPublishedArtifact(
+              pkg,
+              publishedVersion,
+              publishedPackDir,
+            ),
+          );
+          continue;
+        }
+        if (!existsSync(entry.tarballPath)) {
+          throw new Error(
+            `Pre-packed tarball for ${pkg} missing on disk: ${entry.tarballPath}`,
+          );
+        }
+        const artifact = await inspectTarballArtifact(
           entry.tarballPath,
           entry.expectedIntegrity,
-        ),
-      );
+        );
+        if (
+          artifact.name !== pkg ||
+          (entry.expectedVersion !== undefined &&
+            artifact.version !== entry.expectedVersion)
+        ) {
+          throw new Error(
+            `Pre-packed tarball ${entry.tarballPath} contains unexpected package ${artifact.name}@${artifact.version}`,
+          );
+        }
+        artifacts.push(artifact);
+      }
+    } catch (error) {
+      if (publishedPackDir !== undefined) {
+        rmSync(publishedPackDir, { recursive: true, force: true });
+      }
+      throw error;
     }
     return {
       packDir: resolvedPackDir,
       artifacts,
       dispose(): void {
         // Externally supplied candidate tarballs must be retained.
+        if (publishedPackDir !== undefined) {
+          rmSync(publishedPackDir, { recursive: true, force: true });
+        }
       },
     };
   }

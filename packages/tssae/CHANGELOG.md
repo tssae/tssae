@@ -1,5 +1,11 @@
 # tssae
 
+## 0.2.1
+
+### Patch Changes
+
+- Add the moduleDependencies query for single-hop module resolution and expose module-related syntax kinds.
+
 ## 0.2.0
 
 ### Minor Changes

@@ -221,7 +221,7 @@ pub fn resolve_module_path(
             let standard = get_conditions(&standard_options, mode);
             let versioned_types = standard.iter().any(|condition| condition == "types");
             trace.iter().any(|event| {
-                std::ptr::eq(event.message, &RESOLVED_UNDER_CONDITION_0)
+                std::ptr::eq(event.message, &raw const RESOLVED_UNDER_CONDITION_0)
                     && event.args.first().is_some_and(|condition| {
                         custom.contains(condition)
                             && condition != "default"

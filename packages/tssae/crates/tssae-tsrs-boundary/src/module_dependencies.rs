@@ -1,7 +1,9 @@
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
-use tsrs_ast::{Kind, Node, SourceFile, get_source_file_of_node, is_string_literal_like};
+use tsrs_ast::{
+    Kind, Node, SourceFile, get_source_file_of_node, is_source_file_js, is_string_literal_like,
+};
 use tsrs_compiler::Program;
 use tsrs_core::{P, tspath};
 use tsrs_sourcemap::DocumentPosition;
@@ -12,8 +14,13 @@ use crate::impl_resolution::{
     FirstPartyResolutionSource, SourceMapCache, classify_first_party_source,
     is_first_party_workspace_path, package_name_from_manifest, project_reference_source,
 };
+use crate::module_dependency_candidates::{
+    ReferenceDependency, extended_dependency, reference_dependencies, resolve_call_module,
+    resolve_reference_dependency,
+};
 use crate::syntax_view::{
     is_project_source_file, node_location, relative_to_cwd, resolve_against_cwd, slice_source_text,
+    span_location,
 };
 
 #[derive(Clone, Copy, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -76,7 +83,56 @@ pub struct BoundaryModuleDependency {
     pub bindings: Vec<BoundaryModuleDependencyBinding>,
     pub resolution: ModuleDependencyResolution,
     pub evidence: Vec<EvidenceItem>,
-    specifier_node: P<Node>,
+    source: DependencySource,
+}
+
+#[derive(Clone, Copy)]
+enum DependencySource {
+    Ast {
+        outer: P<Node>,
+        specifier: Option<P<Node>>,
+    },
+    Reference(ReferenceDependency),
+}
+
+impl DependencySource {
+    fn text(self) -> Option<&'static str> {
+        match self {
+            Self::Ast { specifier, .. } => specifier
+                .filter(|node| is_string_literal_like(*node))
+                .map(|node| node.text()),
+            Self::Reference(directive) => Some(&directive.reference.get().file_name),
+        }
+    }
+
+    fn locations(
+        self,
+        sf: P<SourceFile>,
+        rel_file: &str,
+    ) -> (DiagnosticLocation, Option<DiagnosticLocation>) {
+        match self {
+            Self::Ast { outer, specifier } => (
+                node_location(sf, rel_file, outer),
+                specifier.map(|specifier| node_location(sf, rel_file, specifier)),
+            ),
+            Self::Reference(directive) => (
+                span_location(sf, rel_file, directive.start, directive.end),
+                Some(span_location(
+                    sf,
+                    rel_file,
+                    directive.reference.pos(),
+                    directive.reference.end(),
+                )),
+            ),
+        }
+    }
+}
+
+struct DependencyCandidate {
+    kind: ModuleDependencyKind,
+    is_type_only: bool,
+    source: DependencySource,
+    bindings: Vec<BoundaryModuleDependencyBinding>,
 }
 
 impl BoundaryProgram {
@@ -152,44 +208,106 @@ impl<'a> ModuleTargetResolver<'a> {
         file: BoundarySourceFile,
     ) -> Vec<BoundaryModuleDependency> {
         let sf = file.0;
-        let mut rows = Vec::new();
+        let mut rows: Vec<_> = reference_dependencies(file)
+            .map(|directive| {
+                self.build_dependency(
+                    checker,
+                    rel_file,
+                    file,
+                    DependencyCandidate {
+                        kind: directive.kind,
+                        is_type_only: directive.kind == ModuleDependencyKind::ReferenceTypes,
+                        source: DependencySource::Reference(directive),
+                        bindings: Vec::new(),
+                    },
+                )
+            })
+            .collect();
+        let include_jsdoc = is_source_file_js(sf);
         let mut pending = vec![sf.as_node()];
         while let Some(node) = pending.pop() {
             node.for_each_child(&mut |child| {
                 pending.push(child);
                 false
             });
-            let Some((kind, specifier)) = static_dependency(node) else {
-                continue;
-            };
-            let (is_type_only, bindings) = static_bindings(node, sf, rel_file);
-            let location = node_location(sf, rel_file, node);
-            let specifier_location = node_location(sf, rel_file, specifier);
-            let specifier_text =
-                is_string_literal_like(specifier).then(|| specifier.text().to_owned());
-            let (resolution, target_evidence) =
-                self.resolve_module_dependency(checker, file, specifier, &specifier_location);
-            let mut evidence = vec![EvidenceItem::simple(
-                "source",
-                source_snippet(&slice_source_text(sf, location.start, location.end)),
-                Some(location.clone()),
-            )];
-            evidence.extend(target_evidence);
-            rows.push(BoundaryModuleDependency {
-                kind,
-                specifier: specifier_text,
-                is_type_only,
-                location,
-                specifier_location: Some(specifier_location),
-                syntax: Some(BoundaryNode(node)),
-                bindings,
-                resolution,
-                evidence,
-                specifier_node: specifier,
-            });
+            if include_jsdoc {
+                pending.extend_from_slice(node.jsdoc(Some(sf.get())));
+            }
+            let (kind, specifier, is_type_only, bindings) =
+                if let Some((kind, specifier)) = static_dependency(node) {
+                    let (is_type_only, bindings) = static_bindings(node, sf, rel_file);
+                    (kind, Some(specifier), is_type_only, bindings)
+                } else if let Some((kind, specifier, is_type_only)) =
+                    extended_dependency(checker, file, node)
+                {
+                    (kind, specifier, is_type_only, Vec::new())
+                } else {
+                    continue;
+                };
+            rows.push(self.build_dependency(
+                checker,
+                rel_file,
+                file,
+                DependencyCandidate {
+                    kind,
+                    is_type_only,
+                    source: DependencySource::Ast {
+                        outer: node,
+                        specifier,
+                    },
+                    bindings,
+                },
+            ));
         }
-        rows.sort_unstable_by_key(|row| (row.location.start, row.location.end, row.kind));
+        rows.sort_by_key(|row| (row.location.start, row.location.end, row.kind));
+        // The compiler can attach the same authored JSDoc to multiple AST nodes.
+        rows.dedup_by_key(|row| (row.location.start, row.location.end, row.kind));
         rows
+    }
+
+    fn build_dependency(
+        &self,
+        checker: &mut BoundaryChecker<'_>,
+        rel_file: &str,
+        file: BoundarySourceFile,
+        candidate: DependencyCandidate,
+    ) -> BoundaryModuleDependency {
+        let DependencyCandidate {
+            kind,
+            is_type_only,
+            source,
+            bindings,
+        } = candidate;
+        let (location, specifier_location) = source.locations(file.0, rel_file);
+        let syntax = match source {
+            DependencySource::Ast { outer, .. } => Some(BoundaryNode(outer)),
+            DependencySource::Reference(_) => None,
+        };
+        let (resolution, target_evidence) = self.resolve_module_dependency(
+            checker,
+            file,
+            kind,
+            source,
+            specifier_location.as_ref().unwrap_or(&location),
+        );
+        let mut evidence = vec![EvidenceItem::simple(
+            "source",
+            source_snippet(&slice_source_text(file.0, location.start, location.end)),
+            Some(location.clone()),
+        )];
+        evidence.extend(target_evidence);
+        BoundaryModuleDependency {
+            kind,
+            specifier: source.text().map(str::to_owned),
+            is_type_only,
+            location,
+            specifier_location,
+            syntax,
+            bindings,
+            resolution,
+            evidence,
+            source,
+        }
     }
 
     /// Revalidates cached deps for a reused AST against the new compiler resolutions.
@@ -205,7 +323,7 @@ impl<'a> ModuleTargetResolver<'a> {
         for (index, row) in cached.iter().enumerate() {
             let at = row.specifier_location.as_ref().unwrap_or(&row.location);
             let (resolution, target) =
-                self.resolve_module_dependency(checker, file, row.specifier_node, at);
+                self.resolve_module_dependency(checker, file, row.kind, row.source, at);
             if resolution != row.resolution || target.as_ref() != row.evidence.get(1) {
                 let updated = &mut changed.get_or_insert_with(|| cached.to_vec())[index];
                 updated.resolution = resolution;
@@ -220,10 +338,11 @@ impl<'a> ModuleTargetResolver<'a> {
         &self,
         checker: &mut BoundaryChecker<'_>,
         file: BoundarySourceFile,
-        specifier: P<Node>,
+        kind: ModuleDependencyKind,
+        source: DependencySource,
         at: &DiagnosticLocation,
     ) -> (ModuleDependencyResolution, Option<EvidenceItem>) {
-        let Some(text) = is_string_literal_like(specifier).then(|| specifier.text()) else {
+        let Some(text) = source.text() else {
             return (
                 gap(
                     "dynamic-module-specifier",
@@ -234,7 +353,32 @@ impl<'a> ModuleTargetResolver<'a> {
                 None,
             );
         };
-        if let Some(resolved) = self
+        let program = BoundaryProgram(self.program);
+        let DependencySource::Ast {
+            outer,
+            specifier: Some(specifier),
+        } = source
+        else {
+            if let DependencySource::Reference(directive) = source
+                && let Some((target, package_name)) =
+                    resolve_reference_dependency(program, file, &directive)
+            {
+                return self.classify(&target, package_name, at);
+            }
+            return (unresolved_module(text, at), None);
+        };
+        if matches!(
+            kind,
+            ModuleDependencyKind::DynamicImport
+                | ModuleDependencyKind::Require
+                | ModuleDependencyKind::ModuleResolve
+        ) {
+            if let Some((target, package_name)) =
+                resolve_call_module(program, file, kind, outer, specifier)
+            {
+                return self.classify(&target, package_name, at);
+            }
+        } else if let Some(resolved) = self
             .program
             .get_resolved_module_from_module_specifier(file.0, specifier)
             .filter(|resolved| resolved.is_resolved())
@@ -257,15 +401,7 @@ impl<'a> ModuleTargetResolver<'a> {
         {
             return self.classify(sf.file_name(), None, at);
         }
-        (
-            gap(
-                "unresolved-module",
-                format!("Module specifier '{text}' could not be resolved."),
-                None,
-                at,
-            ),
-            None,
-        )
+        (unresolved_module(text, at), None)
     }
 
     fn classify(
@@ -382,6 +518,15 @@ impl<'a> ModuleTargetResolver<'a> {
             Some(evidence),
         )
     }
+}
+
+fn unresolved_module(text: &str, at: &DiagnosticLocation) -> ModuleDependencyResolution {
+    gap(
+        "unresolved-module",
+        format!("Module specifier '{text}' could not be resolved."),
+        None,
+        at,
+    )
 }
 
 fn static_dependency(node: P<Node>) -> Option<(ModuleDependencyKind, P<Node>)> {

@@ -103,9 +103,9 @@ impl ResolutionHost for CompilerResolutionHost<'_> {
     }
 }
 
-/// Runs compiler resolution when the Program did not preload a call's specifier.
+/// Resolves a call using its import or require mode, reusing the Program's lookup when available.
 /// The caller has already established that the first argument is a static string.
-pub fn resolve_non_import_call(
+pub fn resolve_call_module(
     program: BoundaryProgram,
     sf: BoundarySourceFile,
     kind: ModuleDependencyKind,
@@ -128,6 +128,13 @@ pub fn resolve_non_import_call(
         }
         _ => return None,
     };
+    if let Some(target) = program
+        .0
+        .get_resolved_module(sf.0, specifier.text(), mode)
+        .filter(|target| target.is_resolved())
+    {
+        return Some(module_target(&target));
+    }
     let host = CompilerResolutionHost(program.0.host().as_ref());
     // This resolver owns its caches and returns only owned path and package names.
     let arena = Region::new_scratch(0);
@@ -136,15 +143,18 @@ pub fn resolve_non_import_call(
     let (target, _) = resolver
         .resolve_module_name(specifier.text(), sf.0.file_name(), mode, None)
         .ok()?;
-    target.is_resolved().then(|| {
-        let package = target.package_id.name;
-        (
-            target.resolved_file_name.to_owned(),
-            (!package.is_empty()).then(|| package.to_owned()),
-        )
-    })
+    target.is_resolved().then(|| module_target(&target))
 }
 
+fn module_target(target: &tsrs_module::ResolvedModule) -> (String, Option<String>) {
+    let package = target.package_id.name;
+    (
+        target.resolved_file_name.to_owned(),
+        (!package.is_empty()).then(|| package.to_owned()),
+    )
+}
+
+#[derive(Clone, Copy)]
 pub struct ReferenceDependency {
     pub kind: ModuleDependencyKind,
     pub reference: P<FileReference>,

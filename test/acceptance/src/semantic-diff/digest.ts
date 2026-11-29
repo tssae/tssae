@@ -33,12 +33,6 @@ const CALL_SYNTAX_KINDS = ["CallExpression", "NewExpression"] as const;
 const FILE_BATCH_SIZE = 50;
 const QUERY_BATCH_SIZE = 150;
 
-type ModuleDependencySample = {
-  readonly kind: string;
-  readonly location: DiagnosticLocation;
-  readonly status: "resolved" | "external" | "inconclusive";
-};
-
 function compareStrings(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
@@ -242,12 +236,8 @@ async function collectFromProjectContext(
 
   for (const fileChunk of chunkArray(files, FILE_BATCH_SIZE)) {
     // A worker can load a baseline package that predates this query.
-    if (
-      "moduleDependencies" in ctx &&
-      typeof ctx.moduleDependencies === "function"
-    ) {
-      const dependencies: readonly ModuleDependencySample[] =
-        await ctx.moduleDependencies({ files: fileChunk });
+    if (typeof ctx.moduleDependencies === "function") {
+      const dependencies = await ctx.moduleDependencies({ files: fileChunk });
       for (const { kind, location, status } of dependencies) {
         addSample(
           "moduleDependencies",

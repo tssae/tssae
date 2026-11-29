@@ -235,6 +235,20 @@ async function collectFromProjectContext(
   const returnNodesRaw: SyntaxNodeResult[] = [];
 
   for (const fileChunk of chunkArray(files, FILE_BATCH_SIZE)) {
+    // A worker can load a baseline package that predates this query.
+    if (typeof ctx.moduleDependencies === "function") {
+      const dependencies = await ctx.moduleDependencies({ files: fileChunk });
+      for (const { kind, location, status } of dependencies) {
+        addSample(
+          "moduleDependencies",
+          "primary",
+          location,
+          `${kind}@${formatPos(location)}`,
+          status,
+        );
+      }
+    }
+
     const [fns, calls, vars, returns] = await Promise.all([
       ctx.findSyntax({ files: fileChunk, kinds: [...FUNCTION_SYNTAX_KINDS] }),
       ctx.findSyntax({ files: fileChunk, kinds: [...CALL_SYNTAX_KINDS] }),
@@ -664,7 +678,7 @@ async function collectFromProjectContext(
 }
 
 /**
- * Deterministically samples all 8 public TSSAE query categories across a project
+ * Deterministically samples public TSSAE query categories across a project
  * context or session, stripping temporary `snapshotId`/`handleId` handles.
  */
 export async function collectQueryDigest(

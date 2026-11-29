@@ -132,6 +132,15 @@ export function View() {
 }
 `;
 
+const moduleSyntaxTs = `export * as facade from "./sources.js";
+export import legacy = require("./sources.js");
+export type Payload = import("./sources.js").RowPayload;
+declare module "./sources.js" {
+  interface HostExtension {}
+}
+export const sourceUrl = import.meta.url;
+`;
+
 const consumerTsconfig = JSON.stringify(
   {
     compilerOptions: {
@@ -170,8 +179,11 @@ import {
   type EngineCallIoMetrics,
   type Gap,
   type InstanceRef,
+  type ModuleDependency,
+  type ModuleDependencyOptions,
   type QueryCompletedEvent,
   type ScannedComment,
+  type SyntaxKind,
   type SyntaxRef,
 } from "tssae";
 
@@ -474,6 +486,60 @@ try {
   assert.ok(observedQueries.some((q) => q.op === "resolveImplementations"));
   assert.ok(observedRpc.some((m) => m.isQueryBatch && m.engineMetrics !== undefined));
 
+  const dependencyOptions: ModuleDependencyOptions = {
+    files: ["src/app.ts", "src/sources.ts"],
+    kinds: ["import"],
+  };
+  const dependencies: readonly ModuleDependency[] = await ctx.moduleDependencies(dependencyOptions);
+  assert.deepEqual(dependencies.map(({ specifier, status }) => [specifier, status]), [
+    ["./sources.js", "resolved"],
+    ["decl-only-ext", "external"],
+    ["@ws/dts-only", "inconclusive"],
+  ]);
+  const [localDependency, externalDependency, workspaceDependency] = dependencies;
+  assert.equal(localDependency?.status, "resolved");
+  assert.equal(localDependency.targetFile, "src/sources.ts");
+  assert.equal(localDependency.location.line, 1);
+  assert.equal(localDependency.specifierLocation?.line, 6);
+  assert.equal(localDependency.isTypeOnly, false);
+  const loadRowBinding = localDependency.bindings.find(({ localName }) => localName === "loadRow");
+  assert.ok(loadRowBinding);
+  const [loadRowBindingDeclaration] = await ctx.resolveDeclarations([loadRowBinding.syntax], {
+    select: { name: true, location: true },
+  });
+  assert.equal(loadRowBindingDeclaration?.name, "loadRow");
+  assert.equal(loadRowBindingDeclaration?.location?.file, "src/sources.ts");
+  const dependencyEvidence = extractBasisEvidence([localDependency]);
+  assert.ok(dependencyEvidence.some(({ at }) => at?.file === "src/app.ts"));
+  assert.ok(dependencyEvidence.some(({ at }) => at?.file === "src/sources.ts"));
+  assert.equal(externalDependency?.status, "external");
+  assert.equal(externalDependency.packageName, "decl-only-ext");
+  assert.equal(workspaceDependency?.status, "inconclusive");
+  assert.ok(workspaceDependency.gaps.length > 0);
+  assert.ok(observedQueries.some(({ op }) => op === "moduleDependencies"));
+
+  const expectedModuleKinds = [
+    "ExportDeclaration",
+    "NamespaceExportDeclaration",
+    "ImportEqualsDeclaration",
+    "ExternalModuleReference",
+    "ImportType",
+    "ModuleDeclaration",
+    "MetaProperty",
+  ] as const satisfies readonly SyntaxKind[];
+  const moduleNodes = await ctx.findSyntax({
+    files: ["src/module-namespace.d.ts", "src/module-syntax.ts"],
+    kinds: expectedModuleKinds,
+  });
+  assert.deepEqual(moduleNodes.map(({ kind }) => kind).sort(), [...expectedModuleKinds].sort());
+  const lookedUpModuleNodes = await ctx.syntaxOf(moduleNodes.map(({ ref }) => ref), {
+    select: { kind: true, location: true },
+  });
+  assert.deepEqual(
+    lookedUpModuleNodes.map(({ kind, location }) => ({ kind, location })),
+    moduleNodes.map(({ kind, location }) => ({ kind, location })),
+  );
+
   // 6. Comment & nextCodeLine scanning for consumer-side ADR 0007 suppression
   const comments: readonly ScannedComment[] = await session.scanComments();
   assert.equal(comments.length, 4);
@@ -545,7 +611,7 @@ await assert.rejects(
 );
 `;
 
-void test("installs candidate tssae out of repo and verifies program queries, evidence/gaps, and comment scanning", async (t) => {
+void test("installs candidate tssae out of repo and verifies program queries, module dependencies, and comment scanning", async (t) => {
   await withAcceptanceHost(
     {
       files: {
@@ -566,6 +632,9 @@ void test("installs candidate tssae out of repo and verifies program queries, ev
         "src/jsx-ambient.d.ts": jsxAmbientSource,
         "src/sources.ts": sourcesTs,
         "src/app.ts": appTs,
+        "src/module-namespace.d.ts":
+          "export as namespace QueryNamespace;\nexport {};\n",
+        "src/module-syntax.ts": moduleSyntaxTs,
         "src/view.tsx": viewTsx,
         "consumer.tsconfig.json": consumerTsconfig,
         "consumer.ts": consumerSource,

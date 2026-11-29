@@ -633,7 +633,7 @@ void test("installs candidate tssae out of repo and verifies program queries, mo
         "src/sources.ts": sourcesTs,
         "src/app.ts": appTs,
         "src/module-namespace.d.ts":
-          "export as namespace QueryNamespace;\nexport {};\n",
+          "export as namespace QueryNamespace;\nexport type NamespaceMarker = unknown;\n",
         "src/module-syntax.ts": moduleSyntaxTs,
         "src/view.tsx": viewTsx,
         "consumer.tsconfig.json": consumerTsconfig,

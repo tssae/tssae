@@ -201,7 +201,7 @@ pub struct SourceMapCache {
 }
 
 impl SourceMapCache {
-    fn get_or_load(
+    pub(crate) fn get_or_load(
         &self,
         program: &'static Program,
         workspace_programs: &[&'static Program],
@@ -761,16 +761,24 @@ fn package_name_for_file(
     {
         return Some(resolved.package_id.name.to_string());
     }
+    package_name_from_manifest(program, file_path)
+        .or_else(|| provenance.map(|p| split_package_specifier(&p.specifier_text).0))
+}
+
+pub(crate) fn package_name_from_manifest(
+    program: &'static Program,
+    file_path: &str,
+) -> Option<String> {
     if let Some((_, Some(entry))) = find_package_info(program, file_path, None)
         && let Some(contents) = entry.contents
         && let Some(name) = contents.get().fields.name.get_value()
     {
         return Some(name.clone());
     }
-    provenance.map(|p| split_package_specifier(&p.specifier_text).0)
+    None
 }
 
-fn find_source_file_in_programs(
+pub(crate) fn find_source_file_in_programs(
     primary: &'static Program,
     workspace_programs: &[&'static Program],
     file_name: &str,
@@ -792,6 +800,41 @@ fn find_source_file_in_programs(
         }
     }
     None
+}
+
+pub(crate) fn project_reference_source(
+    cwd: &str,
+    program: &'static Program,
+    workspace_programs: &[&'static Program],
+    declaration_file: &str,
+) -> Option<(&'static Program, P<SourceFile>)> {
+    let redirect = program.get_parse_file_redirect(declaration_file);
+    if redirect.is_empty() || !is_first_party_workspace_path(cwd, &redirect) {
+        return None;
+    }
+    find_source_file_in_programs(program, workspace_programs, &redirect)
+        .filter(|(_, target)| !target.is_declaration_file())
+}
+
+pub(crate) fn classify_first_party_source(
+    program: &'static Program,
+    sf: P<SourceFile>,
+    from_package_specifier: bool,
+) -> FirstPartyResolutionSource {
+    if program.is_source_from_project_reference(sf.path()) {
+        return FirstPartyResolutionSource::ProjectReference;
+    }
+    let has_custom_conditions = program
+        .options()
+        .custom_conditions
+        .as_deref()
+        .is_some_and(|conditions| !conditions.is_empty());
+    if has_custom_conditions
+        && (program.is_source_file_from_external_library(sf) || from_package_specifier)
+    {
+        return FirstPartyResolutionSource::CustomConditions;
+    }
+    FirstPartyResolutionSource::CurrentProject
 }
 
 const fn is_declaration_node_kind(kind: Kind) -> bool {
@@ -1624,7 +1667,13 @@ impl SemanticFacade<'_> {
                 };
             }
 
-            let resolution_source = self.classify_first_party_source(decl_sf, provenance.as_ref());
+            let resolution_source = classify_first_party_source(
+                program,
+                decl_sf,
+                provenance
+                    .as_ref()
+                    .is_some_and(|p| is_bare_package_specifier(&p.specifier_text)),
+            );
             let pkg_name = find_package_info(program, decl_sf.file_name(), None)
                 .and_then(|(_, info)| info)
                 .and_then(|entry| entry.contents)
@@ -1659,12 +1708,8 @@ impl SemanticFacade<'_> {
         }
 
         // 4. First-party `.d.ts` file: try Priority 1 (parse redirect) then Priority 3 (`declarationMap`).
-        let redirect = program.get_parse_file_redirect(decl_sf.file_name());
-        if !redirect.is_empty()
-            && is_first_party_workspace_path(&cwd, &redirect)
-            && let Some((target_program, target_sf)) =
-                find_source_file_in_programs(program, workspace_programs, &redirect)
-            && !target_sf.is_declaration_file()
+        if let Some((target_program, target_sf)) =
+            project_reference_source(&cwd, program, workspace_programs, decl_sf.file_name())
         {
             let matched_decl = resolve_redirected_declaration(
                 target_sf,
@@ -1816,29 +1861,6 @@ impl SemanticFacade<'_> {
             )],
             evidence: Vec::new(),
         }
-    }
-
-    fn classify_first_party_source(
-        &self,
-        sf: P<SourceFile>,
-        provenance: Option<&ModuleProvenance>,
-    ) -> FirstPartyResolutionSource {
-        let program = self.program();
-        if program.is_source_from_project_reference(sf.path()) {
-            return FirstPartyResolutionSource::ProjectReference;
-        }
-        let has_custom_conditions = program
-            .options()
-            .custom_conditions
-            .as_deref()
-            .is_some_and(|conds| !conds.is_empty());
-        if has_custom_conditions
-            && (program.is_source_file_from_external_library(sf)
-                || provenance.is_some_and(|p| is_bare_package_specifier(&p.specifier_text)))
-        {
-            return FirstPartyResolutionSource::CustomConditions;
-        }
-        FirstPartyResolutionSource::CurrentProject
     }
 
     /// Extracts canonical [`DeclarationIdentity`] (package, version, export subpath, module, member paths)

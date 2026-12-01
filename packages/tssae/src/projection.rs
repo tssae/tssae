@@ -1511,7 +1511,7 @@ fn run_resolve_declarations(
             documentation: select.documentation.then(|| {
                 resolved
                     .primary_decl
-                    .map_or_else(Vec::new, |node| node.documentation(&cwd))
+                    .map_or_else(Vec::new, |node| node.declaration_documentation(&cwd))
             }),
             target: target_id,
             declaration,

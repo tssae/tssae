@@ -233,7 +233,8 @@ void describe("tssae typed call projection", () => {
               "index.d.ts": [
                 "export interface Parser {",
                 "  /** Legacy text parser.",
-                "   * @owner Search team",
+                "   * @owner",
+                "   *   Search team",
                 "   * @deprecated Use numeric inputs. */",
                 "  parse(value: string): string;",
                 "  parse(value: number): number;",
@@ -286,7 +287,7 @@ void describe("tssae typed call projection", () => {
               {
                 name: "owner",
                 content: "Search team",
-                rawText: "@owner Search team",
+                rawText: "@owner\n   *   Search team",
               },
               {
                 name: "deprecated",
@@ -389,10 +390,101 @@ void describe("tssae typed call projection", () => {
     );
   });
 
+  void it("projects nested JSDoc tags with their own authored ranges", async () => {
+    const source = [
+      "/**",
+      " * @param {object} opts - Fields.",
+      " * @param {number} opts.port - Port.",
+      " * @param {string} [opts.host=localhost] - Host.",
+      " */",
+      "export function configure(opts) {}",
+      "/**",
+      " * @callback OnOpen",
+      " * @param {number} port - Port.",
+      " * @returns {void}",
+      " */",
+      "export function register() {}",
+      "configure({port: 1}); register();",
+    ].join("\n");
+    await withTempHost(
+      {
+        files: {
+          "tsconfig.json": '{"compilerOptions":{"allowJs":true}}',
+          "app.js": source,
+        },
+      },
+      async (host) => {
+        const session = await openProject({
+          cwd: host.rootDir,
+          tsconfig: "tsconfig.json",
+        });
+        try {
+          const project = session.project();
+          const calls = await project.findSyntax({
+            files: ["app.js"],
+            kinds: ["CallExpression"],
+          });
+          const resolved = await project.resolveCalls(
+            calls.map((call) => call.ref),
+            { select: { signature: true } },
+          );
+          const signatures = await project.projectSignatures(
+            resolved.map((row) => {
+              assert.ok(row.signature);
+              return row.signature;
+            }),
+            { select: { documentation: true, declaration: true } },
+          );
+          const declarations = await project.resolveDeclarations(
+            signatures.map((row) => {
+              assert.ok(row.declaration);
+              return row.declaration;
+            }),
+            { select: { documentation: true } },
+          );
+          assert.deepEqual(
+            signatures.map((row) => row.documentation),
+            declarations.map((row) => row.documentation),
+          );
+          const tags = signatures.flatMap((row) =>
+            row.documentation.flatMap((doc) => doc.tags),
+          );
+          assert.deepEqual(
+            tags.map(({ name, parameterName, description }) => [
+              name,
+              parameterName,
+              description,
+            ]),
+            [
+              ["param", "opts", "Fields."],
+              ["param", "opts.port", "Port."],
+              ["param", "opts.host", "Host."],
+              ["callback", undefined, undefined],
+              ["param", "port", "Port."],
+              ["returns", undefined, undefined],
+            ],
+          );
+          for (const [index, line] of [1, 2, 3, 7, 8, 9].entries()) {
+            const tag = tags[index]!;
+            assert.equal(tag.rawText, source.split("\n")[line]!.slice(3));
+            assert.equal(
+              Buffer.from(source)
+                .subarray(tag.location.start, tag.location.end)
+                .toString(),
+              tag.rawText,
+            );
+          }
+        } finally {
+          await session.close();
+        }
+      },
+    );
+  });
+
   void it("locates inline tags in the declaration's own description", async () => {
     const description =
-      "Café: see {@link Parser | the parser}, then {@inheritDoc Parser.parse}.";
-    const source = `/** ${description} */\nexport function parse() {}`;
+      "Café: see {@link Parser | a long\n * description}, then {@inheritDoc @scope/pkg!Parser.run} here.";
+    const source = `/** ${description}\n * @owner Platform\n */\nexport function parse() {}`;
     await withTempHost(
       { files: { "tsconfig.json": "{}", "app.ts": source } },
       async (host) => {
@@ -413,10 +505,14 @@ void describe("tssae typed call projection", () => {
           assert.ok(doc);
           assert.equal(doc.description, description);
           assert.deepEqual(
+            doc.tags.map((tag) => tag.name),
+            ["owner"],
+          );
+          assert.deepEqual(
             doc.inlineTags.map(({ name, rawText }) => [name, rawText]),
             [
-              ["link", "{@link Parser | the parser}"],
-              ["inheritDoc", "{@inheritDoc Parser.parse}"],
+              ["link", "{@link Parser | a long\n * description}"],
+              ["inheritDoc", "{@inheritDoc @scope/pkg!Parser.run}"],
             ],
           );
           for (const tag of doc.inlineTags) {

@@ -24,6 +24,7 @@ const consumerTsconfig = JSON.stringify(
 );
 
 const consumerSource = `import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 
 import {
   TssaeError,
@@ -159,6 +160,12 @@ try {
   );
   assert.deepEqual(calleeDecls[0]?.documentation, textSigRow.documentation);
   assert.deepEqual(calleeDecls[1]?.documentation, []);
+  const deprecated = calleeDecls[0]?.documentation[0]?.tags.find((tag) => tag.name === "deprecated");
+  assert.ok(deprecated);
+  assert.equal(deprecated.content, "Use numeric input.");
+  assert.equal(deprecated.rawText, "@deprecated Use numeric input.");
+  const source = readFileSync(deprecated.location.file);
+  assert.equal(source.subarray(deprecated.location.start, deprecated.location.end).toString(), deprecated.rawText);
   assert.equal(calleeDecls[0]?.name, "parseInput");
   assert.equal(calleeDecls[0]?.location?.file, "src/overloads.ts");
   assert.equal(calleeDecls[0]?.location?.line, 1);

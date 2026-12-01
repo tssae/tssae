@@ -119,6 +119,8 @@ export type {
   CallProjectionSelection,
   DeclarationProjectionSelection,
   DocumentationBlock,
+  DocumentationInlineTag,
+  DocumentationTag,
   FullCallProjectionFields,
   FullDeclarationProjectionFields,
   FullSignatureProjectionFields,

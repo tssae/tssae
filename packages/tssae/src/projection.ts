@@ -56,11 +56,31 @@ export type TypePropertyInfo = {
   readonly declaration: DeclarationRef | null;
 };
 
+/** A block tag with the author's content and the exact source span of the marker. */
+export type DocumentationTag = {
+  readonly name: string;
+  readonly content: string;
+  /** Present on parameter tags. */
+  readonly parameterName?: string;
+  readonly description?: string;
+  readonly rawText: string;
+  readonly location: DiagnosticLocation;
+};
+
+/** An inline marker in the block's description, including its enclosing braces. */
+export type DocumentationInlineTag = {
+  readonly name: string;
+  readonly rawText: string;
+  readonly location: DiagnosticLocation;
+};
+
 /** One compiler-attached documentation block in source order. */
 export type DocumentationBlock = {
   readonly rawText: string;
   readonly description: string;
   readonly location: DiagnosticLocation;
+  readonly tags: readonly DocumentationTag[];
+  readonly inlineTags: readonly DocumentationInlineTag[];
 };
 
 export type DeclarationProjectionSelection = {

@@ -84,6 +84,7 @@ export type DocumentationBlock = {
 };
 
 export type DeclarationProjectionSelection = {
+  /** A single identifier declaration can use its variable statement's documentation when it has none of its own. */
   readonly documentation?: true;
   readonly name?: true;
   readonly containerName?: true;
@@ -162,6 +163,7 @@ export type ProjectedCallResolutionRow<
 >;
 
 export type SignatureProjectionSelection = {
+  /** Reads documentation attached directly to this signature's declaration. */
   readonly documentation?: true;
   readonly signatureText?: true;
   readonly declaration?: true;

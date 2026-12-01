@@ -221,4 +221,22 @@ impl BoundaryNode {
             })
             .collect()
     }
+
+    /// A sole named variable may use its statement's documentation when it has none of its own.
+    #[must_use]
+    pub fn declaration_documentation(self, cwd: &str) -> Vec<DocumentationBlock> {
+        let node = self.0;
+        if node.kind() == Kind::VariableDeclaration
+            && node.as_variable_declaration().name().kind() == Kind::Identifier
+            && node.jsdoc(None).is_empty()
+            && let Some(list) = node.parent()
+            && list.kind() == Kind::VariableDeclarationList
+            && let [_] = list.as_variable_declaration_list().declarations().nodes()
+            && let Some(statement) = list.parent()
+            && statement.kind() == Kind::VariableStatement
+        {
+            return Self(statement).documentation(cwd);
+        }
+        self.documentation(cwd)
+    }
 }

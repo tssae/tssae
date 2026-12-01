@@ -1,5 +1,5 @@
 use serde::Serialize;
-use tsrs_ast::{Kind, Node, SourceFile, get_source_file_of_node};
+use tsrs_ast::{Kind, Node, SourceFile, get_source_file_of_node, is_jsdoc_tag};
 use tsrs_core::P;
 use tsrs_scanner::{
     Scanner, get_leading_comment_ranges, get_text_of_jsdoc_comment,
@@ -62,27 +62,41 @@ fn inline_tag(
     }
 }
 
-// The compiler keeps inheritDoc in a JSDocText node. Only braces in prose can open a
-// marker; those inside code examples must remain literal.
-fn inherit_doc_ranges(text: &'static str) -> Vec<(u32, u32)> {
-    let mut ranges = Vec::new();
-    if !text.contains("{@inheritDoc") {
-        return ranges;
+// The compiler splits scoped inheritDoc targets at '@' and links at the first newline.
+// Scan the attached comment so a complete marker owns its contents in both cases.
+fn description_inline_tags(
+    file: P<SourceFile>,
+    relative_file: &str,
+    start: u32,
+    end: u32,
+    block_tags: &mut &[(u32, P<Node>)],
+) -> Vec<DocumentationInlineTag> {
+    let text = &file.text()[start as usize..end as usize];
+    let mut tags = Vec::new();
+    if !text.contains("{@") {
+        return tags;
     }
     let mut scanner = Scanner::new();
     scanner.set_text(text);
     let mut code_ticks = 0;
     loop {
-        match scanner.scan_jsdoc_comment_text_token(code_ticks > 0) {
-            Kind::EndOfFile => return ranges,
+        let kind = scanner.scan_jsdoc_comment_text_token(code_ticks > 0);
+        let pos = scanner.token_start();
+        if block_tags
+            .first()
+            .is_some_and(|(offset, _)| *offset <= start + pos)
+        {
+            return tags;
+        }
+        match kind {
+            Kind::EndOfFile => return tags,
             Kind::BacktickToken => {
-                let start = scanner.token_start();
-                let ticks = text[start as usize..]
+                let ticks = text[pos as usize..]
                     .bytes()
                     .take_while(|&b| b == b'`')
                     .count();
                 let ticks = u32::try_from(ticks).expect("source offsets fit in u32");
-                scanner.reset_pos(start + ticks);
+                scanner.reset_pos(pos + ticks);
                 if code_ticks == 0 {
                     code_ticks = ticks;
                 } else if code_ticks == ticks {
@@ -90,18 +104,33 @@ fn inherit_doc_ranges(text: &'static str) -> Vec<(u32, u32)> {
                 }
             }
             Kind::OpenBraceToken if code_ticks == 0 => {
-                let start = scanner.token_start();
-                let marker = &text[start as usize..];
-                if let Some(rest) = marker.strip_prefix("{@inheritDoc")
+                let Some(marker) = text[pos as usize..].strip_prefix("{@") else {
+                    continue;
+                };
+                let name_end = marker
+                    .find(|c: char| !c.is_ascii_alphabetic())
+                    .unwrap_or(marker.len());
+                let (name, rest) = marker.split_at(name_end);
+                if matches!(name, "inheritDoc" | "link" | "linkplain" | "linkcode")
                     && (rest.starts_with('}') || rest.starts_with(char::is_whitespace))
-                    && let Some((content, _)) = rest.split_once('}')
-                    && !content.contains('{')
+                    && let Some(close) = rest.find(['{', '}'])
+                    && rest.as_bytes()[close] == b'}'
                 {
-                    let end = start
-                        + u32::try_from("{@inheritDoc".len() + content.len() + 1)
+                    let marker_end = pos
+                        + u32::try_from(2 + name.len() + close + 1)
                             .expect("source offsets fit in u32");
-                    ranges.push((start, end));
-                    scanner.reset_pos(end);
+                    tags.push(inline_tag(
+                        file,
+                        relative_file,
+                        name,
+                        start + pos,
+                        start + marker_end,
+                    ));
+                    // A block tag parsed inside this marker (e.g. @scope) is part of its text.
+                    let skipped =
+                        block_tags.partition_point(|(offset, _)| *offset < start + marker_end);
+                    *block_tags = &block_tags[skipped..];
+                    scanner.reset_pos(marker_end);
                 }
             }
             _ => {}
@@ -109,44 +138,60 @@ fn inherit_doc_ranges(text: &'static str) -> Vec<(u32, u32)> {
     }
 }
 
-fn inline_tags(
-    file: P<SourceFile>,
-    relative_file: &str,
-    doc: P<Node>,
-) -> Vec<DocumentationInlineTag> {
-    let mut tags = Vec::new();
-    for &part in doc.comments() {
-        let (Some(start), Some(end)) = (part.pos().source_offset(), part.end().source_offset())
-        else {
-            continue;
+fn push_prose(text: &mut String, raw: &str) {
+    for (index, line) in raw.split_inclusive(['\r', '\n']).enumerate() {
+        let content = if index > 0
+            && let Some(body) = line.trim_start_matches([' ', '\t']).strip_prefix('*')
+        {
+            body.strip_prefix(' ').unwrap_or(body)
+        } else {
+            line
         };
-        let name = match part.kind() {
-            Kind::JSDocLink => "link",
-            Kind::JSDocLinkPlain => "linkplain",
-            Kind::JSDocLinkCode => "linkcode",
-            Kind::JSDocText => {
-                let raw = &file.text()[start as usize..end as usize];
-                for (from, to) in inherit_doc_ranges(raw) {
-                    tags.push(inline_tag(
-                        file,
-                        relative_file,
-                        "inheritDoc",
-                        start + from,
-                        start + to,
-                    ));
-                }
-                continue;
-            }
-            _ => continue,
-        };
-        tags.push(inline_tag(file, relative_file, name, start, end));
+        text.push_str(content);
     }
-    tags
 }
 
-fn block_tag(file: P<SourceFile>, relative_file: &str, tag: P<Node>) -> Option<DocumentationTag> {
+fn authored_text(
+    file: P<SourceFile>,
+    mut start: u32,
+    end: u32,
+    markers: &[DocumentationInlineTag],
+) -> String {
+    let source = file.text();
+    let mut text = String::new();
+    for marker in markers {
+        push_prose(
+            &mut text,
+            &source[start as usize..marker.location.start as usize],
+        );
+        text.push_str(&marker.raw_text);
+        start = marker.location.end;
+    }
+    push_prose(&mut text, &source[start as usize..end as usize]);
+    text.trim().to_owned()
+}
+
+// Object parameter types and callback signatures can own further authored tags.
+fn collect_block_tags(node: P<Node>, tags: &mut Vec<(u32, P<Node>)>) {
+    if is_jsdoc_tag(node)
+        && let Some(pos) = node.pos().source_offset()
+    {
+        tags.push((pos, node));
+    }
+    node.for_each_child(&mut |child| {
+        collect_block_tags(child, tags);
+        false
+    });
+}
+
+fn block_tag(
+    file: P<SourceFile>,
+    relative_file: &str,
+    tag: P<Node>,
+    limit: u32,
+) -> Option<DocumentationTag> {
     let start = tag.pos().source_offset()?;
-    let end = tag.end().source_offset()?;
+    let end = tag.end().source_offset()?.min(limit);
     let source = file.text().get(start as usize..end as usize)?;
     // The parser can consume the next line's indentation and comment margin before stopping.
     let mut raw = source.trim_end();
@@ -158,9 +203,7 @@ fn block_tag(file: P<SourceFile>, relative_file: &str, tag: P<Node>) -> Option<D
     }
     let end = start + u32::try_from(raw.len()).ok()?;
     let name = tag.tag_name();
-    let content = file
-        .text()
-        .get(name.end().source_offset()? as usize..end as usize)?;
+    let content = authored_text(file, name.end().source_offset()?.min(end), end, &[]);
     let parameter = (tag.kind() == Kind::JSDocParameterTag).then(|| {
         let param = tag.as_jsdoc_parameter_or_property_tag();
         let comment = get_text_of_jsdoc_comment(param.comment());
@@ -179,7 +222,7 @@ fn block_tag(file: P<SourceFile>, relative_file: &str, tag: P<Node>) -> Option<D
     Some(DocumentationTag {
         parameter,
         name: name.text().to_owned(),
-        content: content.trim().to_owned(),
+        content,
         raw_text: raw.to_owned(),
         location: span_location(file, relative_file, start, end),
     })
@@ -205,17 +248,41 @@ impl BoundaryNode {
                     .chain(get_trailing_comment_ranges(file.text(), full_start))
                     .find(|range| range.end() == end)?;
                 let start = range.pos();
+                let mut tags = Vec::new();
+                collect_block_tags(*doc, &mut tags);
+                tags.sort_unstable_by_key(|&(pos, _)| pos);
+                let body_end = if file.text()[start as usize..end as usize].ends_with("*/") {
+                    end - 2
+                } else {
+                    end
+                };
+                let body_start = (start + 3).min(body_end);
+                let mut block_tags = tags.as_slice();
+                let markers = description_inline_tags(
+                    file,
+                    &relative_file,
+                    body_start,
+                    body_end,
+                    &mut block_tags,
+                );
+                let description_end = block_tags.first().map_or(body_end, |&(pos, _)| pos);
+                let description = if block_tags.len() == tags.len() {
+                    get_text_of_jsdoc_comment(Some(doc.as_jsdoc().comment()))
+                } else {
+                    authored_text(file, body_start, description_end, &markers)
+                };
                 Some(DocumentationBlock {
                     raw_text: slice_source_text(file, start, end),
-                    description: get_text_of_jsdoc_comment(Some(doc.as_jsdoc().comment())),
+                    description,
                     location: span_location(file, &relative_file, start, end),
-                    inline_tags: inline_tags(file, &relative_file, *doc),
-                    tags: doc
-                        .as_jsdoc()
-                        .tags()
-                        .into_iter()
-                        .flat_map(|tags| tags.nodes())
-                        .filter_map(|&tag| block_tag(file, &relative_file, tag))
+                    inline_tags: markers,
+                    tags: block_tags
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &(_, tag))| {
+                            let limit = block_tags.get(i + 1).map_or(body_end, |&(pos, _)| pos);
+                            block_tag(file, &relative_file, tag, limit)
+                        })
                         .collect(),
                 })
             })

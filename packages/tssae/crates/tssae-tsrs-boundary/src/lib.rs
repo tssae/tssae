@@ -5,6 +5,8 @@
 //! signatures, assignability, and module/project-reference mapping.
 
 pub mod boundary;
+mod documentation;
+pub use documentation::DocumentationBlock;
 pub mod hierarchy;
 pub mod impl_resolution;
 #[deny(clippy::wildcard_enum_match_arm)]

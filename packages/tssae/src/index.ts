@@ -118,6 +118,7 @@ export type {
   AssignabilityResult,
   CallProjectionSelection,
   DeclarationProjectionSelection,
+  DocumentationBlock,
   FullCallProjectionFields,
   FullDeclarationProjectionFields,
   FullSignatureProjectionFields,

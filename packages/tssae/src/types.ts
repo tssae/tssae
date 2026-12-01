@@ -353,10 +353,11 @@ export type ProjectContext = {
   branchCoverage: (
     options: BranchCoverageOptions,
   ) => Promise<readonly BranchCoverageItem[]>;
+  /** A declaration reference projects the exact declaration, including a specific overload. */
   resolveDeclarations: <
     const S extends DeclarationProjectionSelection = Record<never, never>,
   >(
-    targets: readonly (SyntaxRef | CallRef | SignatureRef)[],
+    targets: readonly (SyntaxRef | DeclarationRef | CallRef | SignatureRef)[],
     options?: { readonly select?: S },
   ) => Promise<readonly ProjectedDeclarationRow<S>[]>;
   resolveCalls: <

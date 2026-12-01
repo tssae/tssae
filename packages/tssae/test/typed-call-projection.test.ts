@@ -232,7 +232,9 @@ void describe("tssae typed call projection", () => {
             files: {
               "index.d.ts": [
                 "export interface Parser {",
-                "  /** Legacy text parser. @deprecated Use numeric inputs. */",
+                "  /** Legacy text parser.",
+                "   * @owner Search team",
+                "   * @deprecated Use numeric inputs. */",
                 "  parse(value: string): string;",
                 "  parse(value: number): number;",
                 "}",
@@ -274,8 +276,158 @@ void describe("tssae typed call projection", () => {
             legacy.documentation[0].location.file,
             "node_modules/parser/index.d.ts",
           );
+          assert.deepEqual(
+            legacy.documentation[0].tags.map(({ name, content, rawText }) => ({
+              name,
+              content,
+              rawText,
+            })),
+            [
+              {
+                name: "owner",
+                content: "Search team",
+                rawText: "@owner Search team",
+              },
+              {
+                name: "deprecated",
+                content: "Use numeric inputs.",
+                rawText: "@deprecated Use numeric inputs.",
+              },
+            ],
+          );
           assert.deepEqual(current?.documentation, []);
           assert.deepEqual(current.gaps, []);
+        } finally {
+          await session.close();
+        }
+      },
+    );
+  });
+
+  void it("projects authored parameter names and descriptions from TSDoc and JSDoc", async () => {
+    const examples = [
+      {
+        file: "typed.ts",
+        tag: "@param port - Listening port.",
+        parameter: "port: number",
+      },
+      {
+        file: "plain.js",
+        tag: "@param {number} port - Listening port.",
+        parameter: "port",
+      },
+    ];
+    await withTempHost(
+      {
+        files: {
+          "tsconfig.json": JSON.stringify({
+            compilerOptions: { allowJs: true, checkJs: true },
+          }),
+          ...Object.fromEntries(
+            examples.map(({ file, tag, parameter }) => [
+              file,
+              `/** 🌐 Opens a socket.\n * ${tag}\n */\nexport function open(${parameter}) {}\nopen(123);`,
+            ]),
+          ),
+        },
+      },
+      async (host) => {
+        const session = await openProject({
+          cwd: host.rootDir,
+          tsconfig: "tsconfig.json",
+        });
+        try {
+          const project = session.project();
+          for (const { file, tag } of examples) {
+            const [call] = await project.findSyntax({
+              files: [file],
+              kinds: ["CallExpression"],
+            });
+            assert.ok(call);
+            const [resolved] = await project.resolveCalls([call.ref], {
+              select: { signature: true },
+            });
+            assert.ok(resolved?.signature);
+            const [row] = await project.projectSignatures(
+              [resolved.signature],
+              {
+                select: {
+                  documentation: true,
+                  instantiatedParameterTypes: true,
+                },
+              },
+            );
+            const doc = row?.documentation[0];
+            const param = doc?.tags[0];
+            assert.ok(row && doc && param);
+            assert.equal(param.name, "param");
+            assert.equal(param.parameterName, "port");
+            assert.equal(param.description, "Listening port.");
+            assert.equal(param.rawText, tag);
+            assert.equal(param.location.file, file);
+            assert.equal(
+              param.location.start,
+              Buffer.byteLength("/** 🌐 Opens a socket.\n * "),
+            );
+            assert.equal(
+              param.location.end,
+              param.location.start + Buffer.byteLength(tag),
+            );
+            assert.ok(
+              doc.location.start < param.location.start &&
+                doc.location.end > param.location.end,
+            );
+            assert.equal(
+              row.instantiatedParameterTypes[0]?.type.typeText,
+              "number",
+            );
+          }
+        } finally {
+          await session.close();
+        }
+      },
+    );
+  });
+
+  void it("locates inline tags in the declaration's own description", async () => {
+    const description =
+      "Café: see {@link Parser | the parser}, then {@inheritDoc Parser.parse}.";
+    const source = `/** ${description} */\nexport function parse() {}`;
+    await withTempHost(
+      { files: { "tsconfig.json": "{}", "app.ts": source } },
+      async (host) => {
+        const session = await openProject({
+          cwd: host.rootDir,
+          tsconfig: "tsconfig.json",
+        });
+        try {
+          const project = session.project();
+          const [fn] = await project.findSyntax({
+            kinds: ["FunctionDeclaration"],
+          });
+          assert.ok(fn);
+          const [row] = await project.resolveDeclarations([fn.ref], {
+            select: { documentation: true },
+          });
+          const doc = row?.documentation[0];
+          assert.ok(doc);
+          assert.equal(doc.description, description);
+          assert.deepEqual(
+            doc.inlineTags.map(({ name, rawText }) => [name, rawText]),
+            [
+              ["link", "{@link Parser | the parser}"],
+              ["inheritDoc", "{@inheritDoc Parser.parse}"],
+            ],
+          );
+          for (const tag of doc.inlineTags) {
+            assert.equal(tag.location.file, "app.ts");
+            assert.equal(
+              Buffer.from(source)
+                .subarray(tag.location.start, tag.location.end)
+                .toString(),
+              tag.rawText,
+            );
+          }
         } finally {
           await session.close();
         }

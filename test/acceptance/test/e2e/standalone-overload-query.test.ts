@@ -111,6 +111,7 @@ try {
       select: {
         location: true,
         declaration: true,
+        documentation: true,
         isInstantiated: true,
         instantiatedParameterTypes: true,
         returnType: true,
@@ -125,6 +126,9 @@ try {
 
   assert.equal(textSigRow.location?.file, "src/overloads.ts");
   assert.equal(textSigRow.location?.line, 1);
+  assert.equal(textSigRow.documentation[0]?.description, "Parses legacy text.");
+  assert.equal(textSigRow.documentation[0].location.file, "src/overloads.ts");
+  assert.deepEqual(numSigRow.documentation, []);
   assert.equal(textSigRow.isInstantiated, false);
   assert.equal(textSigRow.instantiatedParameterTypes[0]?.type.typeText, "string");
 
@@ -150,8 +154,10 @@ try {
 
   const calleeDecls = await project.resolveDeclarations(
     [textSigRow.signature, numSigRow.signature],
-    { select: { name: true, location: true } },
+    { select: { name: true, location: true, documentation: true } },
   );
+  assert.deepEqual(calleeDecls[0]?.documentation, textSigRow.documentation);
+  assert.deepEqual(calleeDecls[1]?.documentation, []);
   assert.equal(calleeDecls[0]?.name, "parseInput");
   assert.equal(calleeDecls[0]?.location?.file, "src/overloads.ts");
   assert.equal(calleeDecls[0]?.location?.line, 1);
@@ -217,6 +223,12 @@ void test("installs candidate tssae out of repo, typechecks consumer .d.ts, quer
       assert.equal(host.audit.engineBinarySha256, tssaeArtifact.binarySha256);
       assert.equal(host.audit.hasSourceConditionInExports, false);
       assert.ok(host.audit.auditedSymlinkCount >= 0);
+
+      host.replaceText(
+        "src/overloads.ts",
+        "export function parseInput(value: string)",
+        "/** Parses legacy text. @deprecated Use numeric input. */ export function parseInput(value: string)",
+      );
 
       const tscResult = await host.runTsc("consumer.tsconfig.json");
       assert.equal(

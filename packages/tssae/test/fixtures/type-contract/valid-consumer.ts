@@ -11,6 +11,7 @@ import {
   type CallEffectsResult,
   type CallRef,
   type DeclarationRef,
+  type DocumentationBlock,
   type ExplainCleanupPath,
   type InstanceCleanupScopeResult,
   type InstanceRef,
@@ -117,6 +118,8 @@ export async function runExternalConsumer(cwd: string): Promise<void> {
     );
     void declRows[0]?.packageName;
     void declRows[0]?.exportName;
+    // @ts-expect-error Documentation is available only when selected.
+    void declRows[0]?.documentation;
     const callResolutions = await ctx.resolveCalls(
       syntaxNodes.map((n) => n.ref),
       { select: { signature: true, location: true } },
@@ -165,6 +168,7 @@ export async function runExternalConsumer(cwd: string): Promise<void> {
     }
     const sigRows = await ctx.projectSignatures(sigRefs, {
       select: {
+        documentation: true,
         instantiatedParameterTypes: [0],
         returnType: true,
         declaration: true,
@@ -172,6 +176,8 @@ export async function runExternalConsumer(cwd: string): Promise<void> {
     });
     const firstSig = sigRows[0];
     if (firstSig !== undefined) {
+      const blocks: readonly DocumentationBlock[] = firstSig.documentation;
+      void blocks;
       const param0 = firstSig.instantiatedParameterTypes[0];
       if (param0 !== undefined) {
         const sourceType: TypeRef = param0.type.ref;

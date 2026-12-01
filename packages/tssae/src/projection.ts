@@ -56,7 +56,15 @@ export type TypePropertyInfo = {
   readonly declaration: DeclarationRef | null;
 };
 
+/** One compiler-attached documentation block in source order. */
+export type DocumentationBlock = {
+  readonly rawText: string;
+  readonly description: string;
+  readonly location: DiagnosticLocation;
+};
+
 export type DeclarationProjectionSelection = {
+  readonly documentation?: true;
   readonly name?: true;
   readonly containerName?: true;
   readonly kind?: true;
@@ -69,6 +77,7 @@ export type DeclarationProjectionSelection = {
 };
 
 export type FullDeclarationProjectionFields = {
+  readonly documentation: readonly DocumentationBlock[];
   readonly name: string | null;
   readonly containerName: string | null;
   readonly kind: SyntaxKind | null;
@@ -133,6 +142,7 @@ export type ProjectedCallResolutionRow<
 >;
 
 export type SignatureProjectionSelection = {
+  readonly documentation?: true;
   readonly signatureText?: true;
   readonly declaration?: true;
   readonly location?: true;
@@ -146,6 +156,7 @@ export type SignatureProjectionSelection = {
 };
 
 export type FullSignatureProjectionFields = {
+  readonly documentation: readonly DocumentationBlock[];
   readonly signatureText: string;
   readonly declaration: DeclarationRef | null;
   readonly location: DiagnosticLocation | null;
@@ -263,6 +274,7 @@ type RawInstantiatedParameter = {
 };
 
 type RawDeclarationRow = {
+  readonly documentation?: readonly DocumentationBlock[];
   readonly target: string;
   readonly declaration: string | null;
   readonly gaps: readonly Gap[];
@@ -292,6 +304,7 @@ type RawCallRow = {
 };
 
 type RawSignatureRow = {
+  readonly documentation?: readonly DocumentationBlock[];
   readonly signature: string;
   readonly gaps: readonly Gap[];
   readonly signatureText?: string;
@@ -574,6 +587,8 @@ export function createProjectionQueries(deps: {
               : null,
           gaps: raw.gaps,
         };
+        if (select?.documentation === true)
+          row.documentation = raw.documentation;
         if (select?.name === true) row.name = raw.name ?? null;
         if (select?.containerName === true) {
           row.containerName = raw.containerName ?? null;
@@ -757,6 +772,8 @@ export function createProjectionQueries(deps: {
           signature: signatures[index]!,
           gaps: raw.gaps,
         };
+        if (select.documentation === true)
+          row.documentation = raw.documentation;
         if (select.signatureText === true) {
           row.signatureText = raw.signatureText ?? "";
         }

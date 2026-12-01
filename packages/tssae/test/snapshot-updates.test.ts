@@ -17,6 +17,58 @@ import {
 } from "tssae";
 
 void describe("tssae snapshot updates and stale reference invalidation", () => {
+  void it("projects ordered declaration documentation from the current snapshot", async () => {
+    const source = [
+      "// ordinary directive",
+      "/** Première note. */",
+      "/** Second note. */",
+      "export function documented() {}",
+      "export function undocumented() {}",
+      "missing();",
+    ].join("\n");
+    await withTempHost({
+      files: {
+        "tsconfig.json": "{}",
+        "src/docs.ts": source,
+      },
+    }, async (host) => {
+      const session = await openProject({cwd: host.rootDir, tsconfig: "tsconfig.json"});
+      try {
+        const project = session.project();
+        const [documented, undocumented] = await project.findSyntax({kinds: ["FunctionDeclaration"]});
+        const [unknown] = await project.findSyntax({kinds: ["CallExpression"]});
+        assert.ok(documented && undocumented && unknown);
+        const [plain] = await project.resolveDeclarations([documented.ref]);
+        assert.ok(plain && !Object.hasOwn(plain, "documentation"));
+        const [first, second, unresolved] = await project.resolveDeclarations(
+          [documented.ref, undocumented.ref, unknown.ref],
+          {select: {documentation: true}},
+        );
+        assert.deepEqual(first?.documentation.map((doc) => doc.description), ["Première note.", "Second note."]);
+        assert.deepEqual(first?.documentation.map((doc) => doc.rawText), ["/** Première note. */", "/** Second note. */"]);
+        for (const doc of first.documentation) {
+          assert.equal(doc.location.file, "src/docs.ts");
+          assert.equal(Buffer.from(source).subarray(doc.location.start, doc.location.end).toString(), doc.rawText);
+        }
+        assert.deepEqual(second?.documentation, []);
+        assert.deepEqual(second.gaps, []);
+        assert.equal(unresolved?.declaration, null);
+        assert.ok(unresolved.gaps.length > 0);
+
+        host.replaceText("src/docs.ts", "Première note.", "Revised first note.");
+        await session.update({changed: ["src/docs.ts"]});
+        const updated = session.project();
+        const [fresh] = await updated.findSyntax({kinds: ["FunctionDeclaration"]});
+        assert.ok(fresh);
+        const [row] = await updated.resolveDeclarations([fresh.ref], {select: {documentation: true}});
+        assert.equal(row?.documentation[0]?.description, "Revised first note.");
+        assert.equal(row.documentation[1]?.location.start, Buffer.byteLength("// ordinary directive\n/** Revised first note. */\n"));
+      } finally {
+        await session.close();
+      }
+    });
+  });
+
   void it("rejects stale references of all ProgramRef kinds (including empty-counterpart queries) and stale ProjectContext after session.update()", async () => {
     await withTempHost(
       {

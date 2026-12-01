@@ -7,9 +7,10 @@ use tssae_common::{GapItem, UnknownReason};
 use tssae_tsrs_boundary::module_dependencies::ModuleDependencyKind;
 use tssae_tsrs_boundary::{
     BoundaryCallProjection, BoundaryChecker, BoundaryDeclarationTarget, BoundaryNode,
-    BoundaryProgram, BoundarySemanticFacade, BoundaryTypeSummary, FacadeCallSelect,
-    FacadeDeclarationSelect, FacadeParameterIndexSelection, FacadeSignatureSelect,
-    FacadeTypeSelect, FindSyntaxFilter, SourceRangeSpec, SyntaxLookupOptions, SyntaxView,
+    BoundaryProgram, BoundarySemanticFacade, BoundaryTypeSummary, DocumentationBlock,
+    FacadeCallSelect, FacadeDeclarationSelect, FacadeParameterIndexSelection,
+    FacadeSignatureSelect, FacadeTypeSelect, FindSyntaxFilter, SourceRangeSpec,
+    SyntaxLookupOptions, SyntaxView,
 };
 
 use crate::ir_calls::{CallTargetsRow, DeclarationCallersRow, run_callees_of, run_callers_of};
@@ -224,6 +225,8 @@ pub struct SourceRangeFilter {
 )]
 pub struct DeclarationSelect {
     #[serde(default)]
+    documentation: bool,
+    #[serde(default)]
     name: bool,
     #[serde(default)]
     container_name: bool,
@@ -275,6 +278,8 @@ pub struct CallSelect {
     reason = "JSON projection selection flags map 1:1 to SDK select keys."
 )]
 pub struct SignatureSelect {
+    #[serde(default)]
+    documentation: bool,
     #[serde(default)]
     signature_text: bool,
     #[serde(default)]
@@ -533,6 +538,8 @@ struct TypePropertyPayload {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DeclarationRow {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    documentation: Option<Vec<DocumentationBlock>>,
     target: String,
     declaration: Option<String>,
     gaps: Vec<GapItem>,
@@ -606,6 +613,8 @@ struct CallProjectionRow {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SignatureProjectionRow {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    documentation: Option<Vec<DocumentationBlock>>,
     signature: String,
     gaps: Vec<GapItem>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1499,6 +1508,11 @@ fn run_resolve_declarations(
         });
 
         items.push(DeclarationRow {
+            documentation: select.documentation.then(|| {
+                resolved
+                    .primary_decl
+                    .map_or_else(Vec::new, |node| node.documentation(&cwd))
+            }),
             target: target_id,
             declaration,
             gaps,
@@ -1756,7 +1770,7 @@ fn run_project_signatures(
         signature_text: select.signature_text,
         declaration: select.declaration,
         location: select.location,
-        syntax: select.syntax,
+        syntax: select.syntax || select.documentation,
         parameters: select.parameters,
         min_argument_count: select.min_argument_count,
         has_rest_parameter: select.has_rest_parameter,
@@ -1789,12 +1803,11 @@ fn run_project_signatures(
                 .map(|(decl, sym)| snapshot.alloc_declaration(project_id, decl, sym)),
         );
         let location = ProjectedField::from_option(select.location, fields.location);
-        let syntax = ProjectedField::from_option(
-            select.syntax,
+        let syntax = ProjectedField::from_selected(select.syntax, || {
             fields
                 .syntax_node
-                .map(|decl| snapshot.alloc_syntax(project_id, decl)),
-        );
+                .map(|decl| snapshot.alloc_syntax(project_id, decl))
+        });
         let parameters = fields.parameters.map(|params| {
             params
                 .into_iter()
@@ -1816,7 +1829,20 @@ fn run_project_signatures(
             .return_type
             .map(|summary| alloc_type_summary_with_gap(snapshot, project_id, summary, &mut gaps));
 
+        let documentation = select.documentation.then(|| {
+            if let Some(node) = fields.syntax_node {
+                node.documentation(&cwd)
+            } else {
+                gaps.push(GapItem::from_reason(
+                    UnknownReason::UnresolvedDeclaration,
+                    "Signature has no source declaration.".to_string(),
+                    None,
+                ));
+                Vec::new()
+            }
+        });
         items.push(SignatureProjectionRow {
+            documentation,
             signature: sig_id,
             gaps,
             signature_text: fields.signature_text,

@@ -283,6 +283,108 @@ void describe("tssae typed call projection", () => {
     );
   });
 
+  void it("projects variable and arrow signature documentation from their respective declarations", async () => {
+    const source = [
+      "/** First statement note. */",
+      "/** Second statement note. */",
+      "export const render = () => 1;",
+      "/** Statement with its own variable documentation. */",
+      "export const",
+      "  /** Variable note. */",
+      "  own =",
+      "    /** Arrow note. */",
+      "    () => 1;",
+      "/** Shared statement. */",
+      "const first = 1,",
+      "  /** Second variable. */",
+      "  second = 2;",
+      "/** Destructured pair. */",
+      "const [left, right] = [1, 2];",
+      "console.log(render, own, first, second, left, right);",
+      "render();",
+      "own();",
+    ].join("\n");
+    const files = ["typed.ts", "script.js"];
+    await withTempHost(
+      {
+        files: {
+          "tsconfig.json": JSON.stringify({
+            compilerOptions: { allowJs: true, noEmit: true },
+          }),
+          "typed.ts": source,
+          "script.js": source,
+        },
+      },
+      async (host) => {
+        const session = await openProject({
+          cwd: host.rootDir,
+          tsconfig: "tsconfig.json",
+        });
+        try {
+          const project = session.project();
+          for (const file of files) {
+            const [log, ...calls] = await project.findSyntax({
+              files: [file],
+              kinds: ["CallExpression"],
+            });
+            assert.ok(log?.arguments);
+            const rows = await project.resolveDeclarations(log.arguments, {
+              select: { name: true, documentation: true },
+            });
+            assert.deepEqual(
+              rows.map((row) => [
+                row.name,
+                row.documentation.map((doc) => doc.description),
+              ]),
+              [
+                ["render", ["First statement note.", "Second statement note."]],
+                ["own", ["Variable note."]],
+                ["first", []],
+                ["second", ["Second variable."]],
+                ["left", []],
+                ["right", []],
+              ],
+            );
+            for (const row of rows) {
+              for (const doc of row.documentation) {
+                assert.equal(doc.location.file, file);
+                assert.equal(
+                  source.slice(doc.location.start, doc.location.end),
+                  doc.rawText,
+                );
+                assert.equal(doc.rawText, `/** ${doc.description} */`);
+              }
+            }
+
+            const invocations = await project.resolveCalls(
+              calls.map((call) => call.ref),
+              { select: { signature: true } },
+            );
+            const arrows = await project.projectSignatures(
+              invocations.map((row) => {
+                assert.ok(row.signature);
+                return row.signature;
+              }),
+              { select: { documentation: true } },
+            );
+            assert.deepEqual(
+              arrows.map((row) => row.gaps),
+              [[], []],
+            );
+            assert.deepEqual(
+              arrows.map((row) =>
+                row.documentation.map((doc) => doc.description),
+              ),
+              [[], ["Arrow note."]],
+            );
+          }
+        } finally {
+          await session.close();
+        }
+      },
+    );
+  });
+
   void it("evaluates cross-file overloads and generic instantiation in a single snapshot", async () => {
     await withTempHost(
       { host: "sdk-queries/cross-file-overloads" },

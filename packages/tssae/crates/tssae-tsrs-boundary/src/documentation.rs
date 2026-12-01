@@ -62,6 +62,15 @@ fn inline_tag(
     }
 }
 
+fn is_escaped_brace(text: &str, offset: usize) -> bool {
+    let backslashes = text.as_bytes()[..offset]
+        .iter()
+        .rev()
+        .take_while(|&&byte| byte == b'\\')
+        .count();
+    backslashes % 2 == 1
+}
+
 // The compiler splits scoped inheritDoc targets at '@' and links at the first newline.
 // Scan the attached comment so a complete marker owns its contents in both cases.
 fn description_inline_tags(
@@ -103,7 +112,7 @@ fn description_inline_tags(
                     code_ticks = 0;
                 }
             }
-            Kind::OpenBraceToken if code_ticks == 0 => {
+            Kind::OpenBraceToken if code_ticks == 0 && !is_escaped_brace(text, pos as usize) => {
                 let Some(marker) = text[pos as usize..].strip_prefix("{@") else {
                     continue;
                 };
@@ -113,8 +122,9 @@ fn description_inline_tags(
                 let (name, rest) = marker.split_at(name_end);
                 if matches!(name, "inheritDoc" | "link" | "linkplain" | "linkcode")
                     && (rest.starts_with('}') || rest.starts_with(char::is_whitespace))
-                    && let Some(close) = rest.find(['{', '}'])
-                    && rest.as_bytes()[close] == b'}'
+                    && let Some((close, "}")) = rest
+                        .match_indices(['{', '}'])
+                        .find(|&(pos, _)| !is_escaped_brace(rest, pos))
                 {
                     let marker_end = pos
                         + u32::try_from(2 + name.len() + close + 1)

@@ -482,8 +482,14 @@ void describe("tssae typed call projection", () => {
   });
 
   void it("locates inline tags in the declaration's own description", async () => {
-    const description =
-      "Café: see {@link Parser | a long\n * description}, then {@inheritDoc @scope/pkg!Parser.run} here.";
+    const escapedLabel = String.raw`{@link Parser | a literal \} brace and \{ another}`;
+    const evenBackslashes = String.raw`{@link End | slash \\}`;
+    const description = [
+      "Café: see {@link Parser | a long\n * description}, then {@inheritDoc @scope/pkg!Parser.run} here.",
+      String.raw`Use \{@link Literal\} as text.`,
+      `${escapedLabel} ${evenBackslashes} then a prose brace }.`,
+      String.raw`A pair of backslashes \\{@link Next}.`,
+    ].join(" ");
     const source = `/** ${description}\n * @owner Platform\n */\nexport function parse() {}`;
     await withTempHost(
       { files: { "tsconfig.json": "{}", "app.ts": source } },
@@ -513,6 +519,9 @@ void describe("tssae typed call projection", () => {
             [
               ["link", "{@link Parser | a long\n * description}"],
               ["inheritDoc", "{@inheritDoc @scope/pkg!Parser.run}"],
+              ["link", escapedLabel],
+              ["link", evenBackslashes],
+              ["link", "{@link Next}"],
             ],
           );
           for (const tag of doc.inlineTags) {

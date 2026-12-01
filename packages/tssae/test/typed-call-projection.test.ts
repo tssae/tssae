@@ -169,6 +169,11 @@ void describe("tssae typed call projection", () => {
     await withTempHost(
       { host: "sdk-queries/typed-projection-owner" },
       async (host) => {
+        host.replaceText(
+          "src/contracts.ts",
+          "  protected _register()",
+          "  /** Registers a disposable. */\n  protected _register()",
+        );
         await host.typecheck();
 
         const session = await openProject({
@@ -185,8 +190,13 @@ void describe("tssae typed call projection", () => {
           const rows = await ctx.resolveDeclarations(
             calls.map((call) => call.ref),
             {
-              select: { name: true, containerName: true },
+              select: { name: true, containerName: true, documentation: true },
             },
+          );
+          assert.equal(
+            rows.find((row) => row.name === "_register")?.documentation[0]
+              ?.description,
+            "Registers a disposable.",
           );
           const declarationOwners = new Map<string, string | null>();
           for (const [index, row] of rows.entries()) {
@@ -207,45 +217,70 @@ void describe("tssae typed call projection", () => {
   });
 
   void it("projects documentation from the selected overload in a loaded dependency", async () => {
-    await withTempHost({
-      files: {
-        "tsconfig.json": JSON.stringify({ compilerOptions: { module: "NodeNext" } }),
-        "app.ts": 'import { parser } from "parser";\nparser.parse("x");\nparser.parse(2);',
-      },
-      syntheticPackages: {
-        parser: {
-          packageJson: {name: "parser", types: "./index.d.ts"},
-          files: {
-            "index.d.ts": [
-              "export interface Parser {",
-              "  /** Legacy text parser. @deprecated Use numeric inputs. */",
-              "  parse(value: string): string;",
-              "  parse(value: number): number;",
-              "}",
-              "export declare const parser: Parser;",
-            ].join("\n"),
+    await withTempHost(
+      {
+        files: {
+          "tsconfig.json": JSON.stringify({
+            compilerOptions: { module: "NodeNext" },
+          }),
+          "app.ts":
+            'import { parser } from "parser";\nparser.parse("x");\nparser.parse(2);',
+        },
+        syntheticPackages: {
+          parser: {
+            packageJson: { name: "parser", types: "./index.d.ts" },
+            files: {
+              "index.d.ts": [
+                "export interface Parser {",
+                "  /** Legacy text parser. @deprecated Use numeric inputs. */",
+                "  parse(value: string): string;",
+                "  parse(value: number): number;",
+                "}",
+                "export declare const parser: Parser;",
+              ].join("\n"),
+            },
           },
         },
       },
-    }, async (host) => {
-      const session = await openProject({cwd: host.rootDir, tsconfig: "tsconfig.json"});
-      try {
-        const project = session.project();
-        const calls = await project.findSyntax({files: ["app.ts"], kinds: ["CallExpression"]});
-        const [text, numeric] = await project.resolveCalls(calls.map((call) => call.ref), {select: {signature: true}});
-        assert.ok(text?.signature && numeric?.signature);
-        const refs = [text.signature, numeric.signature];
-        const [plain] = await project.projectSignatures(refs, {select: {location: true}});
-        assert.ok(plain && !Object.hasOwn(plain, "documentation"));
-        const [legacy, current] = await project.projectSignatures(refs, {select: {documentation: true}});
-        assert.equal(legacy?.documentation[0]?.description, "Legacy text parser.");
-        assert.equal(legacy.documentation[0].location.file, "node_modules/parser/index.d.ts");
-        assert.deepEqual(current?.documentation, []);
-        assert.deepEqual(current.gaps, []);
-      } finally {
-        await session.close();
-      }
-    });
+      async (host) => {
+        const session = await openProject({
+          cwd: host.rootDir,
+          tsconfig: "tsconfig.json",
+        });
+        try {
+          const project = session.project();
+          const calls = await project.findSyntax({
+            files: ["app.ts"],
+            kinds: ["CallExpression"],
+          });
+          const [text, numeric] = await project.resolveCalls(
+            calls.map((call) => call.ref),
+            { select: { signature: true } },
+          );
+          assert.ok(text?.signature && numeric?.signature);
+          const refs = [text.signature, numeric.signature];
+          const [plain] = await project.projectSignatures(refs, {
+            select: { location: true },
+          });
+          assert.ok(plain && !Object.hasOwn(plain, "documentation"));
+          const [legacy, current] = await project.projectSignatures(refs, {
+            select: { documentation: true },
+          });
+          assert.equal(
+            legacy?.documentation[0]?.description,
+            "Legacy text parser.",
+          );
+          assert.equal(
+            legacy.documentation[0].location.file,
+            "node_modules/parser/index.d.ts",
+          );
+          assert.deepEqual(current?.documentation, []);
+          assert.deepEqual(current.gaps, []);
+        } finally {
+          await session.close();
+        }
+      },
+    );
   });
 
   void it("evaluates cross-file overloads and generic instantiation in a single snapshot", async () => {

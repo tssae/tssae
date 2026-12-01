@@ -1830,16 +1830,15 @@ fn run_project_signatures(
             .map(|summary| alloc_type_summary_with_gap(snapshot, project_id, summary, &mut gaps));
 
         let documentation = select.documentation.then(|| {
-            if let Some(node) = fields.syntax_node {
-                node.documentation(&cwd)
-            } else {
+            let Some(node) = fields.syntax_node else {
                 gaps.push(GapItem::from_reason(
                     UnknownReason::UnresolvedDeclaration,
                     "Signature has no source declaration.".to_string(),
                     None,
                 ));
-                Vec::new()
-            }
+                return Vec::new();
+            };
+            node.documentation(&cwd)
         });
         items.push(SignatureProjectionRow {
             documentation,

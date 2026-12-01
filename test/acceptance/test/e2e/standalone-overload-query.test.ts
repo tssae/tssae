@@ -152,8 +152,9 @@ try {
   assert.equal(wrapNumSigRow.instantiatedParameterTypes[1]?.type.typeText, "string");
   assert.match(wrapNumSigRow.returnType.typeText, /item:\\s*number/u);
 
+  assert.ok(textSigRow.declaration && numSigRow.declaration);
   const calleeDecls = await project.resolveDeclarations(
-    [textSigRow.signature, numSigRow.signature],
+    [textSigRow.declaration, numSigRow.declaration],
     { select: { name: true, location: true, documentation: true } },
   );
   assert.deepEqual(calleeDecls[0]?.documentation, textSigRow.documentation);

@@ -92,7 +92,7 @@ export type FullDeclarationProjectionFields = {
 export type ProjectedDeclarationRow<
   S extends DeclarationProjectionSelection = Record<never, never>,
 > = {
-  readonly target: SyntaxRef | CallRef | SignatureRef;
+  readonly target: SyntaxRef | DeclarationRef | CallRef | SignatureRef;
   readonly declaration: DeclarationRef | null;
   readonly gaps: readonly Gap[];
 } & Pick<
@@ -558,7 +558,7 @@ export function createProjectionQueries(deps: {
     resolveDeclarations: async <
       const S extends DeclarationProjectionSelection = Record<never, never>,
     >(
-      targets: readonly (SyntaxRef | CallRef | SignatureRef)[],
+      targets: readonly (SyntaxRef | DeclarationRef | CallRef | SignatureRef)[],
       options?: { readonly select?: S },
     ): Promise<readonly ProjectedDeclarationRow<S>[]> => {
       assertOpen();

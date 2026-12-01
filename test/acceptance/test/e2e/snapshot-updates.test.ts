@@ -136,6 +136,15 @@ async function queryCallerSemantics(
   const calleeDecls = await project.resolveDeclarations(sigRefs, {
     select: { name: true, location: true },
   });
+  const exactDecls = await project.resolveDeclarations(declRefs, {
+    select: { name: true, location: true },
+  });
+  for (const [index, row] of exactDecls.entries()) {
+    assert.ok(row.target === declRefs[index]);
+    assert.equal(row.name, calleeDecls[index]?.name);
+    assert.deepEqual(row.location, sigRows[index]?.location);
+  }
+  assert.equal(exactDecls.length, declRefs.length);
   const resolvedCallDecls = await project.resolveDeclarations(callRefs, {
     select: { name: true, location: true },
   });

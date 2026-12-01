@@ -269,6 +269,7 @@ void describe("tssae snapshot updates and stale reference invalidation", () => {
             () => ctx2.resolveDeclarations([staleSyntaxRef]),
             () => ctx2.resolveDeclarations([staleCallRef]),
             () => ctx2.resolveDeclarations([staleSignatureRef]),
+            () => ctx2.resolveDeclarations([staleDeclarationRef]),
             () => ctx2.resolveCalls([staleSyntaxRef]),
             () =>
               ctx2.projectCalls([staleCallRef], { select: { location: true } }),

@@ -92,6 +92,14 @@ void describe("tssae external TypeScript consumer contract", () => {
         readonly expectedPattern: RegExp;
       }[] = [
         {
+          name: "TypeRef passed to resolveDeclarations",
+          body: `
+            declare const typeRef: TypeRef;
+            await ctx.resolveDeclarations([typeRef]);
+          `,
+          expectedPattern: /TS2322|TS2345/u,
+        },
+        {
           name: "DeclarationRef passed to projectCalls",
           body: `
             declare const declRef: DeclarationRef;

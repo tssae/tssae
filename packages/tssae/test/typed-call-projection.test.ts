@@ -268,6 +268,7 @@ void describe("tssae typed call projection", () => {
             ],
             {
               select: {
+                declaration: true,
                 location: true,
                 isInstantiated: true,
                 instantiatedParameterTypes: true,
@@ -275,6 +276,27 @@ void describe("tssae typed call projection", () => {
                 parameters: true,
               },
             },
+          );
+          const textDecl = sigRows[0]?.declaration;
+          const numDecl = sigRows[1]?.declaration;
+          assert.ok(textDecl && numDecl);
+          const declarations = await ctx.resolveDeclarations(
+            [numDecl, textDecl],
+            {
+              select: { name: true, location: true },
+            },
+          );
+          assert.deepEqual(
+            declarations.map(({ target, name, location }) => [
+              target,
+              name,
+              location?.file,
+              location?.line,
+            ]),
+            [
+              [numDecl, "parseInput", "src/overloads.ts", 2],
+              [textDecl, "parseInput", "src/overloads.ts", 1],
+            ],
           );
           assert.equal(sigRows[0]!.location?.file, "src/overloads.ts");
           assert.equal(sigRows[0]!.location?.line, 1);
@@ -644,6 +666,12 @@ void describe("tssae typed call projection", () => {
               err.code === "CROSS_PROJECT_REFERENCE",
           );
           await assert.rejects(
+            () => projB.resolveDeclarations([capturedDecl!]),
+            (err: unknown) =>
+              err instanceof TssaeError &&
+              err.code === "CROSS_PROJECT_REFERENCE",
+          );
+          await assert.rejects(
             () => projB.syntaxOf([capturedDecl!], { select: { kind: true } }),
             (err: unknown) =>
               err instanceof TssaeError &&
@@ -682,6 +710,11 @@ void describe("tssae typed call projection", () => {
               freshProj.projectSignatures([capturedSig], {
                 select: { returnType: true },
               }),
+            (err: unknown) =>
+              err instanceof TssaeError && err.code === "STALE_REFERENCE",
+          );
+          await assert.rejects(
+            () => freshProj.resolveDeclarations([capturedDecl]),
             (err: unknown) =>
               err instanceof TssaeError && err.code === "STALE_REFERENCE",
           );

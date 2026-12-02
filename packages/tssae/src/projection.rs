@@ -2042,7 +2042,9 @@ fn allocate_syntax_lookup_row(
     };
 
     let inspected = syntax_view.inspect_boundary_node(node, lookup_opts);
-    let syntax_ref = snapshot.alloc_syntax(project_id, inspected.node);
+    let origins = snapshot.handles[&target_id].source_projects.clone();
+    let mut alloc = |node| snapshot.alloc_source_syntax(project_id, node, &origins);
+    let syntax_ref = alloc(inspected.node);
 
     SyntaxLookupRow {
         target: target_id,
@@ -2053,35 +2055,20 @@ fn allocate_syntax_lookup_row(
         location: ProjectedField::from_option(select.location, inspected.location),
         expression: ProjectedField::from_option(
             select.expression,
-            inspected
-                .expression
-                .map(|e| snapshot.alloc_syntax(project_id, e)),
+            inspected.expression.map(&mut alloc),
         ),
-        arguments: inspected.arguments.map(|args| {
-            args.into_iter()
-                .map(|arg| snapshot.alloc_syntax(project_id, arg))
-                .collect()
-        }),
-        name: ProjectedField::from_option(
-            select.name,
-            inspected.name.map(|n| snapshot.alloc_syntax(project_id, n)),
-        ),
+        arguments: inspected
+            .arguments
+            .map(|args| args.into_iter().map(&mut alloc).collect()),
+        name: ProjectedField::from_option(select.name, inspected.name.map(&mut alloc)),
         initializer: ProjectedField::from_option(
             select.initializer,
-            inspected
-                .initializer
-                .map(|i| snapshot.alloc_syntax(project_id, i)),
+            inspected.initializer.map(&mut alloc),
         ),
-        body: ProjectedField::from_option(
-            select.body,
-            inspected.body.map(|b| snapshot.alloc_syntax(project_id, b)),
-        ),
-        parameters: inspected.parameters.map(|params| {
-            params
-                .into_iter()
-                .map(|p| snapshot.alloc_syntax(project_id, p))
-                .collect()
-        }),
+        body: ProjectedField::from_option(select.body, inspected.body.map(&mut alloc)),
+        parameters: inspected
+            .parameters
+            .map(|params| params.into_iter().map(&mut alloc).collect()),
     }
 }
 

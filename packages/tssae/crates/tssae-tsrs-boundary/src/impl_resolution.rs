@@ -55,6 +55,8 @@ pub enum FacadeImplementationInput {
 /// Concrete first-party implementation target located in workspace source.
 #[derive(Clone, Debug)]
 pub struct FacadeImplementationTarget {
+    /// The imported declaration output can identify a reference even after a source redirect.
+    pub(crate) declaration_output: Option<tspath::Path>,
     pub file: String,
     pub location: DiagnosticLocation,
     pub declaration_node: P<Node>,
@@ -684,11 +686,18 @@ fn provenance_from_require_decl(
     }
 }
 
-fn trace_symbol_package_provenance(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProvenanceLookup {
+    FirstImport,
+    FirstPackage,
+    DeepestPackage,
+}
+
+fn trace_symbol_provenance(
     checker: &mut CheckerHandle,
     start_sym: P<Symbol>,
     preferred_export: Option<String>,
-    deepest_only: bool,
+    lookup: ProvenanceLookup,
 ) -> Option<ModuleProvenance> {
     let mut current = start_sym;
     let mut export_override = preferred_export;
@@ -701,38 +710,18 @@ fn trace_symbol_package_provenance(
         }
         visited.push(current);
 
-        for &decl in current.declarations() {
+        for decl in current
+            .declarations()
+            .iter()
+            .copied()
+            .chain(current.value_declaration())
+        {
             if let Some(prov) = provenance_from_import_decl_node(decl, export_override.clone())
-                && is_bare_package_specifier(&prov.specifier_text)
+                .or_else(|| provenance_from_require_decl(decl, export_override.clone()))
+                && (lookup == ProvenanceLookup::FirstImport
+                    || is_bare_package_specifier(&prov.specifier_text))
             {
-                if !deepest_only {
-                    return Some(prov);
-                }
-                found = Some(prov);
-            }
-            if let Some(prov) = provenance_from_require_decl(decl, export_override.clone())
-                && is_bare_package_specifier(&prov.specifier_text)
-            {
-                if !deepest_only {
-                    return Some(prov);
-                }
-                found = Some(prov);
-            }
-        }
-
-        if let Some(vd) = current.value_declaration() {
-            if let Some(prov) = provenance_from_import_decl_node(vd, export_override.clone())
-                && is_bare_package_specifier(&prov.specifier_text)
-            {
-                if !deepest_only {
-                    return Some(prov);
-                }
-                found = Some(prov);
-            }
-            if let Some(prov) = provenance_from_require_decl(vd, export_override.clone())
-                && is_bare_package_specifier(&prov.specifier_text)
-            {
-                if !deepest_only {
+                if lookup != ProvenanceLookup::DeepestPackage {
                     return Some(prov);
                 }
                 found = Some(prov);
@@ -741,7 +730,7 @@ fn trace_symbol_package_provenance(
 
         for &decl in current.declarations() {
             if let Some(orig) = export_name_from_alias_decl(decl)
-                && (deepest_only || export_override.is_none())
+                && (lookup == ProvenanceLookup::DeepestPackage || export_override.is_none())
             {
                 export_override = Some(orig);
             }
@@ -760,10 +749,18 @@ fn trace_symbol_package_provenance(
     found
 }
 
+fn implementation_import(checker: &mut CheckerHandle, node: P<Node>) -> Option<ModuleProvenance> {
+    let expr = match node.kind() {
+        Kind::CallExpression | Kind::NewExpression => node.expression()?,
+        _ => node,
+    };
+    find_provenance_for_expr(checker, expr, ProvenanceLookup::FirstImport)
+}
+
 fn find_provenance_for_expr(
     checker: &mut CheckerHandle,
     expr: P<Node>,
-    deepest_only: bool,
+    lookup: ProvenanceLookup,
 ) -> Option<ModuleProvenance> {
     let unwrapped = unwrap_expr_wrappers(expr);
     if let Some(spec_node) = extract_require_specifier_node(unwrapped) {
@@ -790,15 +787,14 @@ fn find_provenance_for_expr(
         }
         if let Some(recv_sym) =
             crate::semantic_facade::get_symbol_at_location_safe(checker, pa.expression())
-            && let Some(prov) =
-                trace_symbol_package_provenance(checker, recv_sym, prop_name, deepest_only)
+            && let Some(prov) = trace_symbol_provenance(checker, recv_sym, prop_name, lookup)
         {
             return Some(prov);
         }
     }
 
     if let Some(raw_sym) = crate::semantic_facade::get_symbol_at_location_safe(checker, unwrapped)
-        && let Some(prov) = trace_symbol_package_provenance(checker, raw_sym, None, deepest_only)
+        && let Some(prov) = trace_symbol_provenance(checker, raw_sym, None, lookup)
     {
         return Some(prov);
     }
@@ -1448,6 +1444,265 @@ fn format_first_party_dts_gap_message(decl_name: &str, decl_file_rel: &str) -> S
     )
 }
 
+impl FacadeImplementationInput {
+    const fn node(self) -> P<Node> {
+        match self {
+            Self::Node(n) | Self::Declaration(n, _) => n,
+        }
+    }
+
+    fn in_program(self, program: &Program) -> Option<Self> {
+        let n = node_in_program(self.node(), program)?;
+        Some(match self {
+            Self::Node(_) => Self::Node(n),
+            Self::Declaration(_, _) => Self::Declaration(n, n.symbol()),
+        })
+    }
+}
+
+/// Maps a shared source span to this program's actual AST before borrowing its checker.
+pub(crate) fn node_in_program(node: P<Node>, program: &Program) -> Option<P<Node>> {
+    fn corresponding(root: P<Node>, target: P<Node>) -> Option<P<Node>> {
+        if root.pos() > target.pos() || root.end() < target.end() {
+            return None;
+        }
+        if root.pos() == target.pos() && root.end() == target.end() && root.kind() == target.kind()
+        {
+            return Some(root);
+        }
+        let mut found = None;
+        root.for_each_child(&mut |child| {
+            found = corresponding(child, target);
+            found.is_some()
+        });
+        found
+    }
+    let sf = get_source_file_of_node(node)?;
+    let local = program.get_source_file_by_path(sf.path())?;
+    if local == sf {
+        Some(node)
+    } else {
+        corresponding(local.as_node(), node)
+    }
+}
+
+/// A declaration output identifies one project even when several referenced projects
+/// compile the same physical source. A detached map only identifies the source.
+pub(crate) fn implementation_owners(
+    caller: &'static Program,
+    sf: P<SourceFile>,
+    declaration: Option<&tspath::Path>,
+    workspace: &[&'static Program],
+) -> Vec<&'static Program> {
+    let owns = |p: &Program| {
+        p.get_source_file_by_path(sf.path())
+            .is_some_and(|f| crate::syntax_view::is_project_source_file(p, f))
+    };
+    let caller_owns = owns(caller);
+    if caller_owns && declaration.is_none() {
+        return vec![caller];
+    }
+    let mut owners: Vec<_> = workspace.iter().copied().filter(|p| owns(p)).collect();
+    if owners.len() > 1 {
+        let mut referenced = Vec::new();
+        let mut outputs = Vec::new();
+        caller.range_resolved_project_reference(|_, config, _, _| {
+            if let Some(cfg) = config
+                && let Some(&owner) = owners
+                    .iter()
+                    .find(|p| p.command_line().config_name() == cfg.config_name())
+            {
+                referenced.push(owner);
+                if let Some(decl) = declaration
+                    && cfg
+                        .output_dts_to_project_reference()
+                        .and_then(|m| m.get(decl))
+                        .is_some_and(|pair| pair.source == sf.file_name())
+                {
+                    outputs.push(owner);
+                }
+            }
+            true
+        });
+        if !outputs.is_empty() {
+            owners = outputs;
+        } else if caller_owns {
+            return vec![caller];
+        } else if !referenced.is_empty() {
+            owners = referenced;
+        }
+    }
+    owners.sort_unstable_by_key(|p| p.command_line().get().config_name());
+    owners
+}
+
+impl FacadeImplementationOutcome {
+    fn unavailable_source(cwd: &str, input: FacadeImplementationInput) -> Self {
+        Self::Inconclusive {
+            declaration_file: None,
+            gaps: vec![GapItem::from_reason(
+                UnknownReason::MissingSourceFile,
+                "The source node is unavailable in its compiler project.".to_string(),
+                node_location_relative(cwd, input.node()),
+            )],
+            evidence: Vec::new(),
+        }
+    }
+
+    fn same_target(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Resolved(a), Self::Resolved(b)) => a.location == b.location,
+            (
+                Self::External {
+                    package_name: a,
+                    declaration_file: af,
+                    evidence: ae,
+                },
+                Self::External {
+                    package_name: b,
+                    declaration_file: bf,
+                    evidence: be,
+                },
+            ) => a == b && af == bf && ae == be,
+            (
+                Self::Inconclusive {
+                    declaration_file: a,
+                    gaps: ag,
+                    ..
+                },
+                Self::Inconclusive {
+                    declaration_file: b,
+                    gaps: bg,
+                    ..
+                },
+            ) => a == b && ag == bg,
+            _ => false,
+        }
+    }
+
+    fn describe_target(&self) -> String {
+        match self {
+            Self::Resolved(t) => format!("{}:{}:{}", t.file, t.location.line, t.location.column),
+            Self::External {
+                declaration_file, ..
+            } => declaration_file
+                .as_deref()
+                .unwrap_or("external declaration")
+                .to_owned(),
+            Self::Inconclusive { gaps, .. } => {
+                gaps.first().map_or("unresolved", |g| g.kind).to_owned()
+            }
+        }
+    }
+}
+
+impl SemanticFacade<'_> {
+    pub(crate) fn resolve_workspace_implementation(
+        &mut self,
+        input: FacadeImplementationInput,
+        source_projects: &[String],
+        workspace: &[&'static Program],
+        cache: &SourceMapCache,
+    ) -> (FacadeImplementationOutcome, Vec<String>) {
+        let primary = self.program();
+        let cwd = self.cwd();
+        let mut candidates = if source_projects.is_empty() {
+            get_source_file_of_node(input.node())
+                .filter(|sf| {
+                    !sf.is_declaration_file()
+                        && primary.get_source_file_by_path(sf.path()).is_none()
+                })
+                .map(|sf| implementation_owners(primary, sf, None, workspace))
+                .filter(|owners| !owners.is_empty())
+                .unwrap_or_else(|| vec![primary])
+        } else {
+            workspace
+                .iter()
+                .copied()
+                .filter(|p| {
+                    source_projects
+                        .iter()
+                        .any(|id| id == p.command_line().config_name())
+                })
+                .collect()
+        };
+        candidates.sort_unstable_by_key(|p| p.command_line().get().config_name());
+        let mut rows = Vec::new();
+        let mut targets = Vec::new();
+        for program in candidates {
+            let result = if std::ptr::eq(primary, program) {
+                self.resolve_implementation(input, None, workspace, cache)
+            } else if let Some(local) = input.in_program(program) {
+                crate::boundary::BoundaryProgram(program).with_type_checker(|checker| {
+                    SemanticFacade::new(cwd, program, checker.0)
+                        .resolve_implementation(local, None, workspace, cache)
+                })
+            } else {
+                FacadeImplementationOutcome::unavailable_source(cwd, input)
+            };
+            if let FacadeImplementationOutcome::Resolved(t) = &result
+                && let Some(sf) = get_source_file_of_node(t.declaration_node)
+            {
+                targets.extend(
+                    implementation_owners(program, sf, t.declaration_output.as_ref(), workspace)
+                        .into_iter()
+                        .map(|p| p.command_line().config_name().to_owned()),
+                );
+            }
+            rows.push((program, result));
+        }
+        let mut rows = rows.into_iter();
+        let Some((first_program, first)) = rows.next() else {
+            return (
+                FacadeImplementationOutcome::unavailable_source(cwd, input),
+                Vec::new(),
+            );
+        };
+        if rows.as_slice().iter().all(|(_, r)| first.same_target(r)) {
+            targets.sort_unstable();
+            targets.dedup();
+            if targets.len() == 1 && targets[0] == primary.command_line().config_name() {
+                targets.clear();
+            }
+            return (first, targets);
+        }
+
+        let specifier = input
+            .in_program(first_program)
+            .and_then(|local| {
+                let node = local.node();
+                crate::boundary::BoundaryProgram(first_program).with_type_checker(|checker| {
+                    implementation_import(checker.0, node).map(|p| p.specifier_text)
+                })
+            })
+            .or_else(|| node_text(input.node()))
+            .unwrap_or_default();
+        let resolutions = std::iter::once((first_program, first))
+            .chain(rows)
+            .map(|(p, r)| {
+                format!(
+                    "{} resolves to {}",
+                    relative_to_cwd(cwd, p.command_line().config_name()),
+                    r.describe_target()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        (
+            FacadeImplementationOutcome::Inconclusive {
+                declaration_file: None,
+                gaps: vec![GapItem::new(
+                    "ambiguous-project-resolution",
+                    format!("Projects disagree on the target of '{specifier}': {resolutions}."),
+                    node_location_relative(cwd, input.node()),
+                )],
+                evidence: Vec::new(),
+            },
+            Vec::new(),
+        )
+    }
+}
+
 impl SemanticFacade<'_> {
     #[must_use]
     pub fn is_first_party_source_file(&self, sf: P<SourceFile>) -> bool {
@@ -1479,7 +1734,9 @@ impl SemanticFacade<'_> {
             unwrap_expr_wrappers(node)
         };
 
-        let Some(prov) = find_provenance_for_expr(self.checker_mut(), expr, true) else {
+        let Some(prov) =
+            find_provenance_for_expr(self.checker_mut(), expr, ProvenanceLookup::DeepestPackage)
+        else {
             return DeclarationProvenance::default();
         };
         if !is_bare_package_specifier(&prov.specifier_text) {
@@ -1522,7 +1779,11 @@ impl SemanticFacade<'_> {
             Kind::TaggedTemplateExpression => call_node.as_tagged_template_expression().tag(),
             _ => return None,
         };
-        let prov = find_provenance_for_expr(self.checker_mut(), callee_expr, false)?;
+        let prov = find_provenance_for_expr(
+            self.checker_mut(),
+            callee_expr,
+            ProvenanceLookup::FirstPackage,
+        )?;
         if !is_bare_package_specifier(&prov.specifier_text) {
             return None;
         }
@@ -1554,6 +1815,7 @@ impl SemanticFacade<'_> {
     pub fn resolve_implementation(
         &mut self,
         input: FacadeImplementationInput,
+        call_site: Option<P<Node>>,
         workspace_programs: &[&'static Program],
         sourcemap_cache: &SourceMapCache,
     ) -> FacadeImplementationOutcome {
@@ -1563,9 +1825,13 @@ impl SemanticFacade<'_> {
         let (anchor_node, provenance, mut decl_opt, mut sym_opt) = match input {
             FacadeImplementationInput::Node(node) => {
                 if matches!(node.kind(), Kind::CallExpression | Kind::NewExpression) {
-                    let prov = node
-                        .expression()
-                        .and_then(|e| find_provenance_for_expr(self.checker_mut(), e, false));
+                    let prov = node.expression().and_then(|e| {
+                        find_provenance_for_expr(
+                            self.checker_mut(),
+                            e,
+                            ProvenanceLookup::FirstPackage,
+                        )
+                    });
                     let resolved = resolve_symbol_for_node(self.checker_mut(), node);
                     let mut decl = pick_bodied_declaration(resolved.symbol, resolved.primary_decl);
                     let mut sym = resolved.symbol;
@@ -1600,7 +1866,13 @@ impl SemanticFacade<'_> {
                                 })
                             })
                         })
-                        .or_else(|| find_provenance_for_expr(self.checker_mut(), node, false));
+                        .or_else(|| {
+                            find_provenance_for_expr(
+                                self.checker_mut(),
+                                node,
+                                ProvenanceLookup::FirstPackage,
+                            )
+                        });
                     let resolved = resolve_symbol_for_node(self.checker_mut(), node);
                     let mut decl = pick_bodied_declaration(resolved.symbol, resolved.primary_decl);
                     let mut sym = resolved.symbol;
@@ -1617,7 +1889,12 @@ impl SemanticFacade<'_> {
             }
             FacadeImplementationInput::Declaration(decl, sym) => {
                 let prov = sym.and_then(|s| {
-                    trace_symbol_package_provenance(self.checker_mut(), s, None, false)
+                    trace_symbol_provenance(
+                        self.checker_mut(),
+                        s,
+                        None,
+                        ProvenanceLookup::FirstPackage,
+                    )
                 });
                 let effective_decl = pick_bodied_declaration(sym, Some(decl));
                 (Some(decl), prov, effective_decl, sym)
@@ -1828,7 +2105,31 @@ impl SemanticFacade<'_> {
                 start: 0,
                 end: 0,
             });
+            let declaration_output = if program.is_source_from_project_reference(decl_sf.path()) {
+                let import = call_site
+                    .or(anchor_node)
+                    .and_then(|node| implementation_import(self.checker_mut(), node));
+                import
+                    .as_ref()
+                    .or(provenance.as_ref())
+                    .and_then(|p| {
+                        program.get_resolved_module_from_module_specifier(
+                            p.containing_sf,
+                            p.specifier_node,
+                        )
+                    })
+                    .map(|r| {
+                        tspath::to_path(
+                            r.resolved_file_name,
+                            &cwd,
+                            program.use_case_sensitive_file_names(),
+                        )
+                    })
+            } else {
+                None
+            };
             return FacadeImplementationOutcome::Resolved(FacadeImplementationTarget {
+                declaration_output,
                 file: decl_file_rel,
                 location,
                 declaration_node: decl_node,
@@ -1883,6 +2184,7 @@ impl SemanticFacade<'_> {
             let pkg_name =
                 package_name_for_file(program, matched_sf.file_name(), provenance.as_ref());
             return FacadeImplementationOutcome::Resolved(FacadeImplementationTarget {
+                declaration_output: Some(decl_sf.path().clone()),
                 file: target_rel,
                 location,
                 declaration_node: target_decl,
@@ -1953,6 +2255,7 @@ impl SemanticFacade<'_> {
                         .filter(|f| f.body().is_some());
                     let final_sym = resolved_impl_decl.symbol();
                     return FacadeImplementationOutcome::Resolved(FacadeImplementationTarget {
+                        declaration_output: Some(decl_sf.path().clone()),
                         file: final_rel,
                         location,
                         declaration_node: resolved_impl_decl,
@@ -2061,10 +2364,17 @@ impl SemanticFacade<'_> {
             .is_source_file_default_library(decl_sf.path());
 
         let prov = expr_for_prov
-            .and_then(|e| find_provenance_for_expr(self.checker_mut(), e, true))
+            .and_then(|e| {
+                find_provenance_for_expr(self.checker_mut(), e, ProvenanceLookup::DeepestPackage)
+            })
             .or_else(|| {
                 resolved.symbol.and_then(|s| {
-                    trace_symbol_package_provenance(self.checker_mut(), s, None, true)
+                    trace_symbol_provenance(
+                        self.checker_mut(),
+                        s,
+                        None,
+                        ProvenanceLookup::DeepestPackage,
+                    )
                 })
             });
 

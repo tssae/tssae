@@ -403,11 +403,11 @@ impl<'a> SyntaxView<'a> {
     }
 }
 
-/// Session-wide registry assigning monotonically increasing [`FileId`] handles to normalized paths.
+/// Session-stable file identities for syntax and IR lowered in a specific compiler project.
 #[derive(Default, Debug)]
 pub struct FileIdRegistry {
-    paths: Vec<String>,
-    path_to_id: FxHashMap<String, FileId>,
+    projects: Vec<String>,
+    files: FxHashMap<String, FxHashMap<String, FileId>>,
 }
 
 impl FileIdRegistry {
@@ -416,25 +416,28 @@ impl FileIdRegistry {
         Self::default()
     }
 
-    pub fn intern(&mut self, rel_file: &str) -> FileId {
-        if let Some(&id) = self.path_to_id.get(rel_file) {
+    pub fn intern(&mut self, project: &str, rel_file: &str) -> FileId {
+        if let Some(id) = self.get(project, rel_file) {
             return id;
         }
-        let id = FileId(u32::try_from(self.paths.len()).unwrap_or(u32::MAX));
-        self.paths.push(rel_file.to_string());
-        self.path_to_id.insert(rel_file.to_string(), id);
+        let id = FileId(u32::try_from(self.projects.len()).unwrap_or(u32::MAX));
+        self.projects.push(project.to_string());
+        self.files
+            .entry(project.to_string())
+            .or_default()
+            .insert(rel_file.to_string(), id);
         id
     }
 
     #[must_use]
-    pub fn get(&self, rel_file: &str) -> Option<FileId> {
-        self.path_to_id.get(rel_file).copied()
+    pub fn get(&self, project: &str, rel_file: &str) -> Option<FileId> {
+        self.files.get(project)?.get(rel_file).copied()
     }
 
     #[must_use]
-    pub fn path(&self, file_id: FileId) -> Option<&str> {
-        self.paths
-            .get(usize::try_from(file_id.0).ok()?)
+    pub fn project(&self, file: FileId) -> Option<&str> {
+        self.projects
+            .get(usize::try_from(file.0).ok()?)
             .map(String::as_str)
     }
 }

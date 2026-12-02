@@ -247,24 +247,14 @@ impl BoundarySnapshotData {
             })
             .collect()
     }
-
-    #[must_use]
-    pub fn source_file_addrs(&self, cwd: &str) -> FxHashMap<String, usize> {
-        let mut addrs = FxHashMap::default();
-        for proj in self.0.snapshot.project_collection.projects() {
-            if let Some(prog) = proj.get_program() {
-                for &sf in prog.get_source_files() {
-                    let rel = relative_to_cwd(cwd, sf.file_name());
-                    let addr = std::ptr::from_ref(&*sf) as usize;
-                    addrs.insert(rel, addr);
-                }
-            }
-        }
-        addrs
-    }
 }
 
 impl BoundaryProgram {
+    #[must_use]
+    pub fn config_name(&self) -> &str {
+        self.0.command_line().get().config_name()
+    }
+
     pub fn with_type_checker<R>(self, f: impl FnOnce(&mut BoundaryChecker<'_>) -> R) -> R {
         // Hold one CheckerLifetime::API instance across every step in the batch so
         // handles, signatures, instantiated types, and assignability share one checker.
@@ -372,12 +362,12 @@ pub fn build_boundary_project_file_catalog(
     let mut seen_rel = FxHashSet::default();
 
     let mut reg = file_ids.write().ok();
-    let mut register_sf = |sf: P<SourceFile>, is_proj: bool| {
+    let mut register_sf = |owner: BoundaryProgram, sf: P<SourceFile>, is_proj: bool| {
         let rel = normalize_path(&relative_to_cwd(cwd, sf.file_name()));
         let Some(ref mut reg) = reg else {
             return;
         };
-        let fid = reg.intern(&rel);
+        let fid = reg.intern(owner.config_name(), &rel);
         sf_by_file_id.entry(fid).or_insert(BoundarySourceFile(sf));
         rel_paths_by_file_id
             .entry(fid)
@@ -389,13 +379,13 @@ pub fn build_boundary_project_file_catalog(
 
     for &sf in program.0.get_source_files() {
         if !program.0.is_source_file_default_library(sf.path()) {
-            register_sf(sf, is_project_source_file(program.0, sf));
+            register_sf(program, sf, is_project_source_file(program.0, sf));
         }
     }
     for &wp in workspace_programs {
         for &sf in wp.0.get_source_files() {
             if !wp.0.is_source_file_default_library(sf.path()) {
-                register_sf(sf, false);
+                register_sf(wp, sf, false);
             }
         }
     }
@@ -633,6 +623,7 @@ pub enum BoundaryImplementationInput {
 /// Concrete first-party implementation target located in workspace source.
 #[derive(Clone)]
 pub struct BoundaryImplementationTarget {
+    pub source_projects: Vec<String>,
     pub file: String,
     pub location: DiagnosticLocation,
     pub declaration_node: BoundaryNode,
@@ -875,6 +866,7 @@ impl<'a> BoundarySemanticFacade<'a> {
     pub fn resolve_implementation(
         &mut self,
         input: BoundaryImplementationInput,
+        source_projects: &[String],
         workspace_programs: &[BoundaryProgram],
         sourcemap_cache: &SourceMapCache,
     ) -> BoundaryImplementationOutcome {
@@ -885,12 +877,16 @@ impl<'a> BoundarySemanticFacade<'a> {
             }
         };
         let raw_programs: Vec<&'static Program> = workspace_programs.iter().map(|p| p.0).collect();
-        match self
-            .inner
-            .resolve_implementation(facade_input, &raw_programs, sourcemap_cache)
-        {
+        let (outcome, source_projects) = self.inner.resolve_workspace_implementation(
+            facade_input,
+            source_projects,
+            &raw_programs,
+            sourcemap_cache,
+        );
+        match outcome {
             FacadeImplementationOutcome::Resolved(target) => {
                 BoundaryImplementationOutcome::Resolved(BoundaryImplementationTarget {
+                    source_projects,
                     file: target.file,
                     location: target.location,
                     declaration_node: BoundaryNode(target.declaration_node),
@@ -969,11 +965,12 @@ impl<'a> BoundarySemanticBridge<'a> {
     }
 
     #[must_use]
-    pub fn ensure_source_file_index(
+    pub fn index_for_project_file(
         &self,
+        file: FileId,
         sf: BoundarySourceFile,
-    ) -> Option<(FileId, Arc<FileSyntaxIndex>)> {
-        self.inner.ensure_source_file_index(sf.0)
+    ) -> Option<Arc<FileSyntaxIndex>> {
+        self.inner.index_for_project_file(file, sf.0)
     }
 
     /// Lowers `scope_node` using this bridge's checker and cached file syntax index.

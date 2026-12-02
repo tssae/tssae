@@ -743,7 +743,7 @@ type CachedScopeOutcome = Result<Arc<FunctionIr>, GapItem>;
 /// Per-file lazy IR cache entry holding a snapshot-independent scope catalog and `OnceLock` slots.
 ///
 /// Never stores `tsrs` arena pointers or transient type/signature handles, allowing safe reuse
-/// across `snapshot.update` whenever the underlying `SourceFile` pointer is unchanged.
+/// across `snapshot.update` while the project resolution layout and source file are unchanged.
 #[derive(Debug)]
 pub struct FileIrEntry {
     pub file_id: FileId,
@@ -866,7 +866,7 @@ impl FileIrEntry {
     }
 }
 
-/// Snapshot-level lazy IR cache indexed by session-stable [`FileId`].
+/// Snapshot-level lazy IR cache indexed by project-scoped, session-stable [`FileId`].
 #[derive(Default, Debug)]
 pub struct SnapshotIrCache {
     files: RwLock<FxHashMap<FileId, Arc<FileIrEntry>>>,

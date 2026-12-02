@@ -19,9 +19,7 @@ use tssae_analysis::{
 use tssae_common::{
     EvidenceItem, FileId, GapItem, LocalSyntaxId, SemanticModel, SummarySource, SyntaxId,
 };
-use tssae_tsrs_boundary::{
-    BoundaryChecker, BoundaryNode, BoundaryProgram, BoundarySymbol, normalize_path,
-};
+use tssae_tsrs_boundary::{BoundaryChecker, BoundaryNode, BoundaryProgram, BoundarySymbol};
 
 use crate::ir_calls::SnapshotIrEnv;
 use crate::ir_instances::InstanceHandleData;
@@ -916,16 +914,8 @@ pub fn run_instance_cleanup(
 
     let workspace_programs = snapshot.workspace_programs();
     let summary_index = Arc::clone(&snapshot.summary_index);
-    let file_ids = Arc::clone(&snapshot.file_ids);
-    let allowed_files: Option<FxHashSet<FileId>> = lookup_files.map(|files| {
-        let mut set = FxHashSet::default();
-        if let Ok(mut reg) = file_ids.write() {
-            for f in files {
-                set.insert(reg.intern(&normalize_path(f)));
-            }
-        }
-        set
-    });
+    let allowed_files =
+        lookup_files.map(|files| snapshot.lookup_file_ids(files, &workspace_programs));
 
     let (materialized, conflict_opt): CleanupBatchMaterialized = {
         let mut env = SnapshotIrEnv::from_snapshot(

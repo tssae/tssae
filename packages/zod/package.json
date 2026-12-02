@@ -1,6 +1,6 @@
 {
   "name": "@tssae/zod",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Pure TypeScript Zod domain extraction and shared validator contracts built on tssae.",
   "license": "MIT",
   "repository": {

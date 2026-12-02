@@ -667,17 +667,20 @@ void test("installs candidate tssae with @tssae/zod and @tssae/drizzle separatel
       });
     }
 
+    assert.equal(zodArtifact.version, "0.1.1");
+    assert.equal(drizzleArtifact.version, "0.1.0");
     const workspaceTssaeRange = `^${tssaeArtifact.version}`;
     assert.deepEqual(zodArtifact.manifest.dependencies, {
-      tssae: zodArtifact.publishedFromNpm ? "^0.2.0" : workspaceTssaeRange,
+      tssae: zodArtifact.publishedFromNpm ? "^0.2.3" : workspaceTssaeRange,
     });
     assert.deepEqual(drizzleArtifact.manifest.dependencies, {
-      "@tssae/zod": "^0.1.0",
+      "@tssae/zod": drizzleArtifact.publishedFromNpm
+        ? "^0.1.0"
+        : `^${zodArtifact.version}`,
       tssae: drizzleArtifact.publishedFromNpm ? "^0.2.0" : workspaceTssaeRange,
     });
 
     for (const artifact of [zodArtifact, drizzleArtifact]) {
-      assert.equal(artifact.version, "0.1.0");
       assert.equal(artifact.manifest.private, undefined);
       assert.deepEqual(artifact.manifest.publishConfig, {
         access: "public",

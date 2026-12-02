@@ -83,11 +83,60 @@ const ZOD_OBJECT_CONSTRUCTORS = new Set([
   "looseObject",
 ]);
 
-const TRANSPARENT_MODIFIER_METHODS = new Set([
+// These Zod string checks and normalizations preserve the presence of the field.
+const STRING_METHODS = new Set([
+  "min",
+  "max",
+  "length",
+  "nonempty",
+  "regex",
+  "includes",
+  "startsWith",
+  "endsWith",
+  "lowercase",
+  "uppercase",
+  "trim",
+  "normalize",
+  "toLowerCase",
+  "toUpperCase",
+  "slugify",
+  "email",
+  "url",
+  "jwt",
+  "emoji",
+  "guid",
+  "uuid",
+  "uuidv4",
+  "uuidv6",
+  "uuidv7",
+  "nanoid",
+  "cuid",
+  "cuid2",
+  "ulid",
+  "base64",
+  "base64url",
+  "xid",
+  "ksuid",
+  "ipv4",
+  "ipv6",
+  "cidrv4",
+  "cidrv6",
+  "e164",
+  "datetime",
+  "date",
+  "time",
+  "duration",
+]);
+
+const CALLBACK_METHODS = new Set([
   "transform",
   "refine",
   "superRefine",
   "check",
+]);
+
+const TRANSPARENT_MODIFIER_METHODS = new Set([
+  ...CALLBACK_METHODS,
   "openapi",
   "describe",
   "meta",
@@ -201,6 +250,7 @@ type SchemaEvaluation = {
 };
 
 type ResolvedDeclarationInfo = {
+  readonly containerName: string | null;
   readonly name: string | null;
   readonly kind: string | null;
   readonly location: DiagnosticLocation | null;
@@ -511,6 +561,7 @@ class ZodProjectEvaluator {
       .resolveDeclarations([ref], {
         select: {
           name: true,
+          containerName: true,
           kind: true,
           location: true,
           syntax: true,
@@ -526,6 +577,7 @@ class ZodProjectEvaluator {
         }
         return {
           name: row.name,
+          containerName: row.containerName,
           kind: row.kind,
           location: row.location,
           syntax: row.syntax,
@@ -868,6 +920,42 @@ class ZodProjectEvaluator {
     return undefined;
   }
 
+  /** Nested methods can have a declaration location but no package export identity. */
+  async zodMethodDeclaration(
+    callee: AstNode | undefined,
+  ): Promise<ResolvedDeclarationInfo | null> {
+    if (callee === undefined) {
+      return null;
+    }
+    const declaration = await this.resolveDeclaration(callee.ref);
+    if (!declaration?.isExternal) {
+      return null;
+    }
+    if (declaration.packageName !== null) {
+      return declaration.packageName === "zod" ? declaration : null;
+    }
+    const packageFile = declaration.location?.file
+      .replaceAll("\\", "/")
+      .split("/node_modules/")
+      .at(-1);
+    return packageFile?.startsWith("zod/") ? declaration : null;
+  }
+
+  async preservesStringPresence(
+    callee: AstNode | undefined,
+    receiver: AstNode,
+  ): Promise<boolean> {
+    const declaration = await this.zodMethodDeclaration(callee);
+    if (
+      declaration?.containerName !== "_ZodString" &&
+      declaration?.containerName !== "ZodString"
+    ) {
+      return false;
+    }
+    // Coercion can accept null before the string check runs.
+    return !(await this.getTypeText(receiver.ref)).includes("ZodCoercedString");
+  }
+
   async evaluateFieldExpression(
     tree: AstTree,
     exprNode: AstNode,
@@ -895,7 +983,10 @@ class ZodProjectEvaluator {
     ];
 
     if (unwrapped.kind === "CallExpression") {
-      const { methodName, receiverNode } = inspectCallCallee(tree, unwrapped);
+      const { calleeNode, methodName, receiverNode } = inspectCallCallee(
+        tree,
+        unwrapped,
+      );
       const args = (unwrapped.arguments ?? [])
         .map((r) => resolveChild(tree, r))
         .filter((n): n is AstNode => n !== undefined);
@@ -912,6 +1003,18 @@ class ZodProjectEvaluator {
                 visited,
               )
             : undefined;
+        // Zod 4 runs an inner default even when the optional field is omitted.
+        if (
+          inner?.input.resolved &&
+          inner.input.requirement === "defaulted" &&
+          inner.output.resolved &&
+          inner.output.requirement === "defaulted" &&
+          (await this.zodMethodDeclaration(calleeNode))?.location?.file
+            .replaceAll("\\", "/")
+            .includes("/zod/v4/")
+        ) {
+          return inner;
+        }
         const applyOpt = (side: FieldSide | undefined): KnownFieldSide =>
           side !== undefined && side.resolved
             ? { ...side, requirement: "optional", evidence: fieldEvidence }
@@ -1083,22 +1186,45 @@ class ZodProjectEvaluator {
 
       if (
         methodName !== undefined &&
-        TRANSPARENT_MODIFIER_METHODS.has(methodName)
+        receiverNode !== undefined &&
+        (TRANSPARENT_MODIFIER_METHODS.has(methodName) ||
+          (STRING_METHODS.has(methodName) &&
+            (await this.preservesStringPresence(calleeNode, receiverNode))))
       ) {
-        if (receiverNode !== undefined) {
-          const inner = await this.evaluateFieldExpression(
-            tree,
-            receiverNode,
-            fieldName,
-            fieldLocation,
-            visited,
+        const inner = await this.evaluateFieldExpression(
+          tree,
+          receiverNode,
+          fieldName,
+          fieldLocation,
+          visited,
+        );
+        if (
+          CALLBACK_METHODS.has(methodName) &&
+          (await this.zodMethodDeclaration(calleeNode))
+        ) {
+          const unknown = UNKNOWN_UNRESOLVED_SIDE(
+            {
+              kind: "unresolved-schema-field",
+              message: `The ${methodName} callback determines the behavior of field "${fieldName}"`,
+              at: fieldLocation,
+            },
+            fieldEvidence,
           );
+          // A refinement can reject null or an omitted value that the underlying schema accepts.
+          const afterCheck = (side: FieldSide): FieldSide =>
+            side.resolved && (side.nullable || side.requirement !== "required")
+              ? unknown
+              : side;
           return {
             name: fieldName,
-            input: { ...inner.input, evidence: fieldEvidence },
-            output: { ...inner.output, evidence: fieldEvidence },
+            input: afterCheck(inner.input),
+            output:
+              methodName === "transform" || methodName === "check"
+                ? unknown
+                : afterCheck(inner.output),
           };
         }
+        return inner;
       }
 
       if (

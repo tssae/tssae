@@ -11,6 +11,10 @@ import {
   type PreparedTempHost,
 } from "@tssae/test-hosts";
 import {
+  parseMixed,
+  parseStrings,
+} from "@tssae/test-hosts/hosts/domain-libraries/zod-string-methods/src/strings.ts";
+import {
   buildValidatorInputFields,
   extractZodFieldModifiers,
   extractZodInputFields,
@@ -117,6 +121,194 @@ void describe("@tssae/zod", () => {
       assert.deepEqual(outCalls[0]!.presentFields, ["age", "id"]);
       assert.deepEqual(outCalls[0]!.optionalFields, ["bio"]);
     });
+  });
+
+  void it("preserves field presence through built-in string methods at schemas and parse calls", async () => {
+    const valid = {
+      chained: " x ",
+      length: "x",
+      trimmed: " x ",
+      formatted: "x@example.org",
+      pattern: "abc",
+      normalized: "e\u0301",
+      nullable: "ok",
+    };
+    assert.deepEqual(parseStrings(valid).data, {
+      ...valid,
+      chained: "x",
+      trimmed: "x",
+      normalized: "É",
+      defaulted: "fallback",
+      optionalDefault: "fallback",
+    });
+    for (const name of Object.keys(valid)) {
+      const omitted: Record<string, string> = { ...valid };
+      delete omitted[name];
+      assert.equal(parseStrings(omitted).success, false);
+      assert.equal(
+        parseStrings({ ...valid, [name]: null }).success,
+        name === "nullable",
+      );
+    }
+
+    for (const name of [
+      "optional",
+      "optionalNullable",
+      "defaulted",
+      "optionalDefault",
+    ] as const) {
+      assert.equal(
+        parseStrings({ ...valid, [name]: null }).success,
+        name === "optionalNullable" || name === "defaulted",
+      );
+      assert.equal(
+        parseStrings({ ...valid, [name]: " ok " }).data?.[name],
+        "ok",
+      );
+    }
+
+    await withZodHost(
+      "domain-libraries/zod-string-methods",
+      async (host) => {
+        const session = await openProject({
+          cwd: host.rootDir,
+          tsconfig: "tsconfig.json",
+        });
+        try {
+          const ctx = session.project();
+          const inputs = (await extractZodInputFields(ctx)).filter(
+            (row) => row.schemaName === "stringSchema",
+          );
+          const outputs = (await extractZodOutputFields(ctx)).filter(
+            (row) => row.schemaName === "stringSchema",
+          );
+          const required = [
+            "chained",
+            "formatted",
+            "length",
+            "normalized",
+            "nullable",
+            "pattern",
+            "trimmed",
+          ];
+          assert.deepEqual(inputs.map((row) => row.siteKind).sort(), [
+            "call",
+            "schema",
+          ]);
+          assert.deepEqual(outputs.map((row) => row.siteKind).sort(), [
+            "call",
+            "schema",
+          ]);
+          for (const row of inputs) {
+            assert.deepEqual(row.requiredFields, required);
+            assert.deepEqual(row.optionalFields, [
+              "defaulted",
+              "optional",
+              "optionalDefault",
+              "optionalNullable",
+            ]);
+          }
+          for (const row of outputs) {
+            assert.deepEqual(
+              row.presentFields,
+              [...required, "defaulted", "optionalDefault"].sort(),
+            );
+            assert.deepEqual(row.optionalFields, [
+              "optional",
+              "optionalNullable",
+            ]);
+          }
+          for (const row of [...inputs, ...outputs]) {
+            assert.deepEqual(row.gaps, []);
+            assert.deepEqual(row.defaultedFields, [
+              "defaulted",
+              "optionalDefault",
+            ]);
+            for (const name of ["nullable", "optionalNullable", "defaulted"])
+              assert.equal(row.fields[name]?.nullable, true);
+            assert.equal(row.fields.chained?.nullable, false);
+            assert.ok(
+              row.fields.chained?.evidence?.some(
+                (ev) => ev.at?.file === "src/strings.ts" && ev.at.line === 4,
+              ),
+            );
+          }
+        } finally {
+          await session.close();
+        }
+      },
+      { linkZod: true },
+    );
+  });
+
+  void it("keeps gaps at fields with custom or unproven string behavior", async () => {
+    const values = {
+      known: " x ",
+      transformed: "x",
+      overwritten: "x",
+      coerced: null,
+      narrowed: "x",
+    };
+    assert.deepEqual(parseMixed(values).data, {
+      known: "x",
+      custom: "custom",
+      transformed: null,
+      overwritten: "x",
+      dynamic: "fallback",
+      coerced: "null",
+      narrowed: "x",
+    });
+    assert.equal(parseMixed({ ...values, narrowed: null }).success, false);
+    await withZodHost(
+      "domain-libraries/zod-string-methods",
+      async (host) => {
+        const session = await openProject({
+          cwd: host.rootDir,
+          tsconfig: "tsconfig.json",
+        });
+        try {
+          const ctx = session.project();
+          const inputs = (await extractZodInputFields(ctx)).filter(
+            (row) => row.schemaName === "mixedSchema",
+          );
+          const outputs = (await extractZodOutputFields(ctx)).filter(
+            (row) => row.schemaName === "mixedSchema",
+          );
+          assert.equal(inputs.length, 2);
+          assert.equal(outputs.length, 2);
+          for (const row of inputs)
+            assert.deepEqual(row.requiredFields, ["known", "transformed"]);
+          for (const row of outputs)
+            assert.deepEqual(row.presentFields, ["known"]);
+          for (const row of [...inputs, ...outputs]) {
+            assert.equal(row.hasDynamicFields, true);
+            const source = host.readText("src/strings.ts");
+            const fields = row.gaps.map((gap) => {
+              assert.equal(gap.kind, "unresolved-schema-field");
+              assert.equal(gap.at?.file, "src/strings.ts");
+              assert.ok(gap.at);
+              return source.slice(gap.at.start, gap.at.end).split(":")[0]!;
+            });
+            assert.deepEqual(
+              fields.sort(),
+              "presentFields" in row
+                ? [
+                    "coerced",
+                    "custom",
+                    "dynamic",
+                    "narrowed",
+                    "overwritten",
+                    "transformed",
+                  ]
+                : ["coerced", "custom", "dynamic", "narrowed", "overwritten"],
+            );
+          }
+        } finally {
+          await session.close();
+        }
+      },
+      { linkZod: true },
+    );
   });
 
   void it("distinguishes .nullable(), .optional(), .nullish(), v3 .default(), v4 .prefault()/.catch(), and unwraps outer chains", async () => {

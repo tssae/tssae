@@ -5,7 +5,7 @@ use tsrs_ast::{
     Kind, Node, SourceFile, get_source_file_of_node, is_external_module_augmentation,
     is_module_with_string_literal_name, is_source_file_js, is_string_literal_like,
 };
-use tsrs_compiler::Program;
+use tsrs_compiler::{CheckerHandle, Program};
 use tsrs_core::{ModuleKind, P, tspath};
 use tssae_common::{DiagnosticLocation, EvidenceItem, GapItem};
 
@@ -467,21 +467,7 @@ impl<'a> ModuleTargetResolver<'a> {
         specifier: P<Node>,
         at: &DiagnosticLocation,
     ) -> DependencyTarget {
-        // The checker can also resolve a file in its default import mode. Only
-        // ambient declarations may supply a target after the requested mode failed.
-        if let Some(symbol) = checker
-            .0
-            .resolve_external_module_name_exported(specifier, None)
-            && let Some((declaration, sf)) = symbol
-                .declarations()
-                .iter()
-                .copied()
-                .filter(|&node| {
-                    is_module_with_string_literal_name(node)
-                        && !is_external_module_augmentation(node)
-                })
-                .find_map(|node| get_source_file_of_node(node).map(|sf| (node, sf)))
-        {
+        if let Some((declaration, sf)) = ambient_module_declaration(checker.0, specifier) {
             let file_name = sf.file_name();
             let declaration_file = relative_to_cwd(self.cwd, file_name);
             let (resolution, mut evidence) = if !sf.is_declaration_file()
@@ -644,6 +630,24 @@ impl<'a> ModuleTargetResolver<'a> {
             Some(evidence),
         )
     }
+}
+
+/// After physical resolution fails, only a visible ambient module can supply the
+/// target. A file found in the checker's default import mode or a module
+/// augmentation alone does not establish an ambient module.
+pub(crate) fn ambient_module_declaration(
+    checker: &mut CheckerHandle,
+    specifier: P<Node>,
+) -> Option<(P<Node>, P<SourceFile>)> {
+    checker
+        .resolve_external_module_name_exported(specifier, None)?
+        .declarations()
+        .iter()
+        .copied()
+        .filter(|&node| {
+            is_module_with_string_literal_name(node) && !is_external_module_augmentation(node)
+        })
+        .find_map(|node| get_source_file_of_node(node).map(|sf| (node, sf)))
 }
 
 fn unresolved_module(text: &str, at: &DiagnosticLocation) -> ModuleDependencyResolution {

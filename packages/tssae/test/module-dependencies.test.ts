@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { it } from "node:test";
 
 import {
@@ -162,6 +163,133 @@ void it("uses compiler aliases and distinguishes external declarations from unre
         );
       } finally {
         await session.close();
+      }
+    },
+  );
+});
+
+void it("uses the visible ambient declaration for Node module calls", async () => {
+  await withTempHost(
+    {
+      files: {
+        "package.json": '{"type":"module"}',
+        "tsconfig.json":
+          '{"compilerOptions":{"module":"NodeNext","types":["node"]},"files":["entry.ts"]}',
+        "entry.ts": [
+          'import path from "node:path";',
+          'export const joined = path.join("a", "b");',
+          'import fictitious from "node:uninstalled";',
+          'import absent from "absent-package";',
+          "fictitious.join();",
+          "absent.join();",
+        ].join("\n"),
+      },
+      setup: (host) => {
+        linkNodeModulesPackage(
+          host.rootDir,
+          "@types/node",
+          dirname(
+            createRequire(import.meta.url).resolve("@types/node/package.json"),
+          ),
+        );
+      },
+    },
+    async (host) => {
+      const session = await openProject({ cwd: host.rootDir });
+      try {
+        const project = session.project();
+        const [dependency] = await project.moduleDependencies({
+          files: ["entry.ts"],
+        });
+        assert.equal(dependency?.status, "external");
+        assert.match(dependency.declarationFile ?? "", /\/path\.d\.ts$/u);
+        assert.ok(dependency.syntax);
+        const [module] = await project.resolveImplementations([
+          dependency.syntax,
+        ]);
+        assert.equal(module?.status, "external");
+        assert.equal(module.declarationFile, dependency.declarationFile);
+        assert.deepEqual(module.evidence[0]?.at, dependency.evidence[1]?.at);
+        const [syntax, ...unknownCalls] = await project.findSyntax({
+          files: ["entry.ts"],
+          kinds: ["CallExpression"],
+        });
+        assert.ok(syntax);
+        const unknownTargets = await project.resolveImplementations(
+          unknownCalls.map(({ ref }) => ref),
+        );
+        assert.equal(unknownTargets.length, 2);
+        for (const result of unknownTargets) {
+          assert.equal(result.status, "inconclusive");
+          assert.equal(result.gaps[0]?.kind, "missing-package");
+        }
+        const [declaration] = await project.resolveDeclarations([syntax.ref], {
+          select: { name: true, location: true, isExternal: true },
+        });
+        assert.equal(declaration?.name, "join");
+        assert.equal(declaration.isExternal, true);
+        assert.equal(declaration.location?.file, dependency.declarationFile);
+        assert.ok(declaration.declaration);
+        const [call] = await project.resolveCalls([syntax.ref]);
+        assert.ok(call?.call);
+        const implementations = await project.resolveImplementations([
+          syntax.ref,
+          call.call,
+          declaration.declaration,
+        ]);
+        assert.equal(implementations.length, 3);
+        for (const result of implementations) {
+          assert.equal(result.status, "external");
+          assert.equal(result.declarationFile, declaration.location?.file);
+          assert.deepEqual(result.evidence[0]?.at, declaration.location);
+        }
+        const [callees] = await project.calleesOf([call.call]);
+        assert.equal(callees?.completeness, "incomplete");
+        assert.deepEqual(
+          callees.gaps.map(({ kind, at }) => [kind, at]),
+          [["open-external-hierarchy", syntax.location]],
+        );
+        const [instances] = await project.resolveInstances([call.call]);
+        assert.equal(instances?.status, "inconclusive");
+        assert.deepEqual(
+          instances.gaps.map(({ kind, at }) => [kind, at]),
+          [["missing-behavior-summary", syntax.location]],
+        );
+      } finally {
+        await session.close();
+      }
+
+      host.writeText(
+        "tsconfig.json",
+        '{"compilerOptions":{"module":"NodeNext","types":[]},"files":["entry.ts"]}',
+      );
+      const withoutTypes = await openProject({ cwd: host.rootDir });
+      try {
+        const project = withoutTypes.project();
+        const dependencies = await project.moduleDependencies({
+          files: ["entry.ts"],
+        });
+        assert.equal(dependencies.length, 3);
+        for (const dependency of dependencies) {
+          assert.equal(dependency.status, "inconclusive");
+          assert.equal(dependency.gaps[0]?.kind, "unresolved-module");
+          assert.equal(dependency.declarationFile, null);
+        }
+        const calls = await project.findSyntax({
+          files: ["entry.ts"],
+          kinds: ["CallExpression"],
+        });
+        const implementations = await project.resolveImplementations(
+          calls.map(({ ref }) => ref),
+        );
+        assert.equal(implementations.length, 3);
+        for (const [index, result] of implementations.entries()) {
+          assert.equal(result.status, "inconclusive");
+          assert.equal(result.gaps[0]?.kind, "missing-package");
+          assert.deepEqual(result.gaps[0]?.at, calls[index]?.location);
+        }
+      } finally {
+        await withoutTypes.close();
       }
     },
   );
@@ -442,6 +570,23 @@ void it("distinguishes a first-party ambient declaration from a missing module",
             "globals.ts",
           ],
         ]);
+        const project = session.project();
+        const dependencies = await project.moduleDependencies({
+          files: ["entry.ts"],
+        });
+        for (const dependency of dependencies) {
+          assert.ok(dependency.syntax);
+          assert.equal(dependency.status, "inconclusive");
+          const [implementation] = await project.resolveImplementations([
+            dependency.syntax,
+          ]);
+          assert.equal(implementation?.status, "inconclusive");
+          assert.equal(
+            implementation.declarationFile,
+            dependency.declarationFile,
+          );
+          assert.equal(implementation.gaps[0]?.kind, "missing-source-file");
+        }
       } finally {
         await session.close();
       }

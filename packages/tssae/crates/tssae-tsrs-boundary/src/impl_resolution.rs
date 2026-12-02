@@ -7,9 +7,9 @@ use std::{
 use rustc_hash::FxHashMap;
 use serde::Serialize;
 use tsrs_ast::{
-    Kind, ModifierFlags, Node, NodeFlags, SourceFile, Symbol, SymbolFlags,
+    Kind, ModifierFlags, Node, NodeFlags, SourceFile, Symbol, SymbolFlags, find_ancestor,
     get_combined_modifier_flags, get_combined_node_flags, get_source_file_of_node,
-    is_function_like_declaration,
+    is_function_like_declaration, is_module_with_string_literal_name,
 };
 use tsrs_compiler::{CheckerHandle, Program};
 use tsrs_core::{P, tspath};
@@ -24,6 +24,7 @@ use tsrs_vfs::FS;
 use tssae_common::{DeclarationIdentity, DiagnosticLocation, EvidenceItem, GapItem, UnknownReason};
 
 use crate::BoundarySnapshotData;
+use crate::module_dependencies::ambient_module_declaration;
 use crate::semantic_facade::{
     SemanticFacade, resolve_symbol_for_node, unwrap_aliased_symbol, unwrap_sym_declarations,
 };
@@ -1528,7 +1529,9 @@ impl SemanticFacade<'_> {
         let resolved = self
             .program()
             .get_resolved_module_from_module_specifier(prov.containing_sf, prov.specifier_node);
-        if resolved.is_some_and(|r| r.is_resolved()) {
+        if resolved.is_some_and(|r| r.is_resolved())
+            || ambient_module_declaration(self.checker_mut(), prov.specifier_node).is_some()
+        {
             return None;
         }
         Some(GapItem {
@@ -1628,21 +1631,41 @@ impl SemanticFacade<'_> {
             && is_bare_package_specifier(&prov.specifier_text)
         {
             let resolved_mod = program
-                .get_resolved_module_from_module_specifier(prov.containing_sf, prov.specifier_node);
-            if resolved_mod.is_none_or(|r| !r.is_resolved()) {
-                return FacadeImplementationOutcome::Inconclusive {
-                    declaration_file: None,
-                    gaps: vec![GapItem::new(
-                        "missing-package",
-                        format!(
-                            "Package specifier '{}' could not be resolved from '{}'.",
-                            prov.specifier_text,
-                            relative_to_cwd(&cwd, prov.containing_sf.file_name())
-                        ),
-                        gap_at,
-                    )],
-                    evidence: Vec::new(),
+                .get_resolved_module_from_module_specifier(prov.containing_sf, prov.specifier_node)
+                .filter(|r| r.is_resolved());
+            if resolved_mod.is_none() {
+                let Some((module, _)) =
+                    ambient_module_declaration(self.checker_mut(), prov.specifier_node)
+                else {
+                    return FacadeImplementationOutcome::Inconclusive {
+                        declaration_file: None,
+                        gaps: vec![GapItem::new(
+                            "missing-package",
+                            format!(
+                                "Package specifier '{}' could not be resolved from '{}'.",
+                                prov.specifier_text,
+                                relative_to_cwd(&cwd, prov.containing_sf.file_name())
+                            ),
+                            gap_at,
+                        )],
+                        evidence: Vec::new(),
+                    };
                 };
+                // A module-level query has no member declaration to use as evidence.
+                if decl_opt.is_none()
+                    && anchor_node.is_some_and(|node| {
+                        node == prov.specifier_node
+                            || matches!(
+                                node.kind(),
+                                Kind::ImportDeclaration
+                                    | Kind::ImportEqualsDeclaration
+                                    | Kind::ExportDeclaration
+                            )
+                    })
+                {
+                    decl_opt = Some(module);
+                    sym_opt = module.symbol();
+                }
             }
 
             // Module-level import (e.g. `ImportDeclaration` or specifier string) without a value declaration.
@@ -1747,6 +1770,21 @@ impl SemanticFacade<'_> {
         // 3. First-party non-declaration source file: determine whether resolved via project reference,
         // `customConditions`, or directly in the current project.
         if !decl_sf.is_declaration_file() {
+            if decl_node.flags().intersects(NodeFlags::Ambient)
+                && find_ancestor(decl_node, is_module_with_string_literal_name).is_some()
+            {
+                return FacadeImplementationOutcome::Inconclusive {
+                    declaration_file: Some(decl_file_rel.clone()),
+                    gaps: vec![GapItem::from_reason(
+                        UnknownReason::MissingSourceFile,
+                        format!(
+                            "Only an ambient module declaration was found in '{decl_file_rel}'."
+                        ),
+                        gap_at.or(decl_loc),
+                    )],
+                    evidence: Vec::new(),
+                };
+            }
             if is_unbodied_callable_or_signature(decl_node) {
                 return FacadeImplementationOutcome::Inconclusive {
                     declaration_file: None,

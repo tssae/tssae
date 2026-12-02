@@ -8,6 +8,7 @@ mod module_dependencies;
 mod observe;
 mod projection;
 mod serve;
+mod source_projects;
 
 use std::{env, ffi::OsString, process::ExitCode, thread};
 

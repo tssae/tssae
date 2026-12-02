@@ -1,6 +1,7 @@
 use std::{
     borrow::Cow,
     cell::{OnceCell, RefCell},
+    fmt::Write as _,
     sync::{Arc, RwLock},
 };
 
@@ -372,6 +373,41 @@ impl<'a> SemanticFacade<'a> {
     pub fn raw_signature_declaration_node(sig: P<Signature>) -> Option<P<Node>> {
         sig.declaration()
             .or_else(|| sig.target().and_then(|t| t.declaration()))
+    }
+
+    /// A display alias alone can hide different declarations or property types in two programs.
+    pub fn comparison_type(&mut self, ty: P<Type>, enclosing: Option<P<Node>>) -> String {
+        let flags = TypeFormatFlags::NoTruncation | TypeFormatFlags::InTypeAlias;
+        let mut label = self
+            .checker
+            .type_to_string_ex_exported(ty, enclosing, flags, None);
+        let Some(symbol) = ty.symbol().filter(|s| {
+            s.flags()
+                .intersects(SymbolFlags::Class | SymbolFlags::Interface)
+        }) else {
+            return label;
+        };
+        if let Some(at) = symbol
+            .declarations()
+            .first()
+            .and_then(|d| node_location_relative(self.cwd, *d))
+        {
+            let _ = write!(label, " at {}:{}:{}", at.file, at.line, at.column);
+        }
+        for property in self.checker.get_properties_of_type_exported(ty).to_vec() {
+            let name = property.name();
+            if let Some(member) = self.checker.get_type_of_property_of_type_exported(ty, name) {
+                let text = self
+                    .checker
+                    .type_to_string_ex_exported(member, enclosing, flags, None);
+                let _ = write!(label, ", {name}: {text}");
+            }
+        }
+        label
+    }
+
+    pub fn unknown_type(&mut self) -> FacadeTypeSummary {
+        self.summarize_type(self.checker.get_unknown_type(), None)
     }
 
     pub fn type_at_location(&mut self, node: P<Node>) -> FacadeTypeSummary {
@@ -901,6 +937,8 @@ pub struct SemanticModelBridge<'a> {
     program: &'static Program,
     workspace_programs: Cow<'a, [&'static Program]>,
     source_programs: RefCell<FxHashMap<P<SourceFile>, &'static Program>>,
+    pub(crate) source_choices: std::collections::BTreeMap<String, String>,
+    pub(crate) source_alternatives: RefCell<std::collections::BTreeMap<String, Vec<String>>>,
     checker: RefCell<&'a mut CheckerHandle>,
     syntax: RefCell<SyntaxCatalogBridge>,
     file_index: Option<(&'a FileSyntaxIndex, FileId)>,
@@ -927,6 +965,8 @@ impl<'a> SemanticModelBridge<'a> {
             program,
             workspace_programs: Cow::Borrowed(&[]),
             source_programs: RefCell::default(),
+            source_choices: std::collections::BTreeMap::new(),
+            source_alternatives: RefCell::default(),
             checker: RefCell::new(checker),
             syntax: RefCell::new(SyntaxCatalogBridge::new(cwd)),
             file_index: None,
@@ -1005,6 +1045,8 @@ impl<'a> SemanticModelBridge<'a> {
             program,
             workspace_programs,
             source_programs: RefCell::default(),
+            source_choices: std::collections::BTreeMap::new(),
+            source_alternatives: RefCell::default(),
             checker: RefCell::new(checker),
             syntax: RefCell::new(SyntaxCatalogBridge::new(cwd)),
             file_index: None,
@@ -1077,91 +1119,54 @@ impl<'a> SemanticModelBridge<'a> {
         }
     }
 
-    /// Chooses a checker for a mapped scope, retaining a located gap when the
-    /// body uses an import with different declarations in its candidate projects.
-    fn source_scope_program(
-        &self,
-        node: P<Node>,
-        owners: &[&'static Program],
-    ) -> Result<&'static Program, GapItem> {
-        fn visit(
-            cwd: &str,
-            checker: &mut CheckerHandle,
-            node: P<Node>,
-            uses: &mut Vec<(P<Node>, Option<DiagnosticLocation>)>,
-        ) {
-            if node.kind() == Kind::Identifier
-                && let Some(sym) = get_symbol_at_location_safe(checker, node)
-                && sym.flags().intersects(SymbolFlags::Alias)
-            {
-                let declaration = resolve_symbol_for_node(checker, node).primary_decl;
-                uses.push((
-                    node,
-                    declaration.and_then(|decl| node_location_relative(cwd, decl)),
-                ));
-            }
-            node.for_each_child(&mut |n| {
-                visit(cwd, checker, n, uses);
-                false
-            });
-        }
+    /// Record the source interpretations reached by this analysis. Behavior queries replay
+    /// the same traversal under each interpretation before merging its observable facts.
+    fn source_scope_program(&self, node: P<Node>, owners: &[&'static Program]) -> &'static Program {
         let Some(&first) = owners.first() else {
-            return Ok(self.program);
+            return self.program;
         };
-        if owners.len() > 1 {
-            let mut previous: Option<Vec<(P<Node>, Option<DiagnosticLocation>)>> = None;
-            for &owner in owners {
-                let local =
-                    crate::impl_resolution::node_in_program(node, owner).ok_or_else(|| {
-                        GapItem::from_reason(
-                            UnknownReason::MissingSourceFile,
-                            "Shared scope is unavailable in the source project.".to_owned(),
-                            node_location_relative(self.cwd, node),
-                        )
-                    })?;
-                let uses = crate::boundary::BoundaryProgram(owner).with_type_checker(|c| {
-                    let mut uses = Vec::new();
-                    visit(self.cwd, c.0, local, &mut uses);
-                    uses
-                });
-                if let Some(initial) = &previous {
-                    for ((reference, initial), (_, other)) in std::iter::zip(initial, &uses) {
-                        if initial != other {
-                            let target = |l: &Option<DiagnosticLocation>| {
-                                l.as_ref().map_or_else(
-                                    || "unresolved".to_owned(),
-                                    |l| format!("{}:{}:{}", l.file, l.line, l.column),
-                                )
-                            };
-                            return Err(GapItem::new(
-                                "ambiguous-project-resolution",
-                                format!(
-                                    "Projects disagree on the target of '{}': {} resolves to {}, {} resolves to {}.",
-                                    node_text(*reference).unwrap_or_default(),
-                                    relative_to_cwd(self.cwd, first.command_line().config_name()),
-                                    target(initial),
-                                    relative_to_cwd(self.cwd, owner.command_line().config_name()),
-                                    target(other)
-                                ),
-                                node_location_relative(self.cwd, *reference),
-                            ));
-                        }
-                    }
-                } else {
-                    previous = Some(uses);
-                }
-            }
+        if owners.len() < 2 {
+            return first;
         }
-        Ok(first)
+        let Some(file) = get_source_file_of_node(node) else {
+            return first;
+        };
+        let key = file.file_name();
+        let name = self.source_choices.get(key);
+        if name.is_none() {
+            self.source_alternatives
+                .borrow_mut()
+                .entry(key.to_owned())
+                .or_insert_with(|| {
+                    owners
+                        .iter()
+                        .map(|p| p.command_line().config_name().to_owned())
+                        .collect()
+                });
+        }
+        name.and_then(|n| {
+            owners
+                .iter()
+                .copied()
+                .find(|p| p.command_line().config_name() == n)
+        })
+        .unwrap_or(first)
     }
 
     pub(crate) fn intern_source_scope(
         &self,
         node: P<Node>,
         origins: &[String],
-    ) -> Result<Option<SyntaxId>, GapItem> {
+    ) -> Result<SyntaxId, GapItem> {
+        let missing = || {
+            GapItem::from_reason(
+                UnknownReason::MissingSourceFile,
+                "Scope is unavailable in its source project.".to_owned(),
+                node_location_relative(self.cwd, node),
+            )
+        };
         if origins.is_empty() {
-            return Ok(self.intern_syntax(node));
+            return self.intern_syntax(node).ok_or_else(missing);
         }
         let owners: Vec<_> = origins
             .iter()
@@ -1172,14 +1177,14 @@ impl<'a> SemanticModelBridge<'a> {
                     .find(|p| p.command_line().config_name() == id)
             })
             .collect();
-        let owner = self.source_scope_program(node, &owners)?;
+        let owner = self.source_scope_program(node, &owners);
         let Some(local) = crate::impl_resolution::node_in_program(node, owner) else {
-            return Ok(None);
+            return Err(missing());
         };
         if let Some(sf) = get_source_file_of_node(local) {
             self.source_programs.borrow_mut().insert(sf, owner);
         }
-        Ok(self.intern_syntax(local))
+        self.intern_syntax(local).ok_or_else(missing)
     }
 
     fn program_for_node(&self, node: P<Node>) -> &'static Program {
@@ -1267,6 +1272,14 @@ impl<'a> SemanticModelBridge<'a> {
             .intern(owner.command_line().config_name(), &rel_file);
         self.index_for_project_file(file_id, sf)?;
         Some(file_id)
+    }
+
+    pub(crate) fn source_project(&self, syntax: SyntaxId) -> Option<String> {
+        let registry = self.file_ids.as_ref()?.read().ok()?;
+        registry
+            .project(syntax.file_id())
+            .filter(|owner| *owner != self.program.command_line().config_name())
+            .map(str::to_owned)
     }
 
     pub(crate) fn index_for_project_file(
@@ -1721,6 +1734,7 @@ impl SemanticModelBridge<'_> {
             .and_then(node_text)
             .or_else(|| sym.map(|s| s.name().to_string()));
         Some(ImplementationFact::Resolved(ResolvedImplementationFact {
+            source_projects: Vec::new(),
             file,
             location,
             declaration_syntax: decl_syntax,
@@ -1740,6 +1754,7 @@ impl SemanticModelBridge<'_> {
     ) -> ImplementationFact {
         match outcome {
             FacadeImplementationOutcome::Resolved(mut target) => {
+                let mut source_projects = Vec::new();
                 if let Some(sf) = get_source_file_of_node(target.declaration_node) {
                     let owners = crate::impl_resolution::implementation_owners(
                         caller,
@@ -1747,19 +1762,20 @@ impl SemanticModelBridge<'_> {
                         target.declaration_output.as_ref(),
                         &self.workspace_programs,
                     );
-                    let owner = match self.source_scope_program(
+                    if owners.len() > 1
+                        || owners
+                            .first()
+                            .is_some_and(|p| !std::ptr::eq(*p, self.program))
+                    {
+                        source_projects = owners
+                            .iter()
+                            .map(|p| p.command_line().config_name().to_owned())
+                            .collect();
+                    }
+                    let owner = self.source_scope_program(
                         target.fn_node.unwrap_or(target.declaration_node),
                         &owners,
-                    ) {
-                        Ok(owner) => owner,
-                        Err(gap) => {
-                            return ImplementationFact::Inconclusive {
-                                declaration_file: target.declaration_file,
-                                gaps: vec![gap],
-                                evidence: Vec::new(),
-                            };
-                        }
-                    };
+                    );
                     if let Some(local) =
                         crate::impl_resolution::node_in_program(target.declaration_node, owner)
                         && local != target.declaration_node
@@ -1797,6 +1813,7 @@ impl SemanticModelBridge<'_> {
                     }
                 };
                 ImplementationFact::Resolved(ResolvedImplementationFact {
+                    source_projects,
                     file: target.file,
                     location: target.location,
                     declaration_syntax,

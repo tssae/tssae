@@ -293,6 +293,7 @@ pub enum HandlePayload {
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub enum HandleInternKey {
+    CheckerValues(String, Vec<String>),
     Syntax(String, BoundaryNode, Vec<String>),
     Declaration {
         project_id: String,
@@ -307,6 +308,7 @@ pub enum HandleInternKey {
         call_node: Option<BoundaryNode>,
     },
     Type {
+        source_projects: Vec<String>,
         project_id: String,
         ty: BoundaryType,
         enclosing: Option<BoundaryNode>,
@@ -319,10 +321,24 @@ pub enum HandleInternKey {
 }
 
 pub struct HandleEntry {
+    /// Project-local values retained by a projection shared across multiple checkers.
+    pub checker_values: Vec<String>,
+    pub ambiguity: Option<GapItem>,
     /// Effective compiler projects for syntax reached through an implementation mapping.
     pub source_projects: Vec<String>,
     pub project_id: String,
     pub payload: HandlePayload,
+}
+
+impl HandleEntry {
+    /// Retrieve the checker-local value corresponding to a particular source project.
+    pub fn checker_id<'a>(&'a self, owner: &str, original: &'a str) -> &'a str {
+        self.source_projects
+            .iter()
+            .position(|p| p == owner)
+            .and_then(|i| self.checker_values.get(i))
+            .map_or(original, String::as_str)
+    }
 }
 
 pub struct SnapshotState {
@@ -394,6 +410,8 @@ impl SnapshotState {
         self.handles.insert(
             id.clone(),
             HandleEntry {
+                checker_values: Vec::new(),
+                ambiguity: None,
                 source_projects: source_projects.to_vec(),
                 project_id: project_id.to_string(),
                 payload,
@@ -419,6 +437,10 @@ impl SnapshotState {
                 source_projects: projects,
                 ..
             }
+            | HandleInternKey::Type {
+                source_projects: projects,
+                ..
+            }
             | HandleInternKey::Declaration {
                 source_projects: projects,
                 ..
@@ -426,6 +448,35 @@ impl SnapshotState {
             _ => &[],
         };
         let id = self.alloc_handle(prefix, project_id, payload, source_projects);
+        self.handle_intern.insert(key, id.clone());
+        id
+    }
+
+    pub fn merge_checker_values(
+        &mut self,
+        project_id: &str,
+        representative: String,
+        values: Vec<String>,
+        origins: &[String],
+        ambiguity: Option<GapItem>,
+    ) -> String {
+        if values.len() < 2 {
+            return representative;
+        }
+        let key = HandleInternKey::CheckerValues(representative.clone(), values.clone());
+        if let Some(id) = self.handle_intern.get(&key) {
+            return id.clone();
+        }
+        let payload = self.handles[&representative].payload;
+        let prefix = match payload {
+            HandlePayload::Type { .. } => "typ",
+            HandlePayload::Signature { .. } => "sig",
+            _ => unreachable!("checker value"),
+        };
+        let id = self.alloc_handle(prefix, project_id, payload, origins);
+        let entry = self.handles.get_mut(&id).expect("new handle");
+        entry.checker_values = values;
+        entry.ambiguity = ambiguity;
         self.handle_intern.insert(key, id.clone());
         id
     }
@@ -529,6 +580,7 @@ impl SnapshotState {
     pub fn alloc_type(
         &mut self,
         project_id: &str,
+        origins: &[String],
         ty: BoundaryType,
         enclosing: Option<BoundaryNode>,
     ) -> String {
@@ -536,6 +588,7 @@ impl SnapshotState {
             "typ",
             project_id,
             HandleInternKey::Type {
+                source_projects: origins.to_vec(),
                 project_id: project_id.to_string(),
                 ty,
                 enclosing,

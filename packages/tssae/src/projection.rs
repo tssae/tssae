@@ -1,3 +1,7 @@
+use crate::source_projects::{
+    describe_declaration, disagreement, local_node, source_results, unavailable_projection_node,
+    with_source_checker,
+};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -1328,9 +1332,15 @@ fn run_find_syntax(
 fn alloc_type_summary_payload(
     snapshot: &mut SnapshotState,
     project_id: &str,
+    origins: &[String],
     summary: BoundaryTypeSummary,
 ) -> TypeSummaryPayload {
-    let type_ref = snapshot.alloc_type(project_id, summary.ty, summary.enclosing);
+    let type_ref = snapshot.alloc_type(
+        project_id,
+        origins.first().map_or(&[], std::slice::from_ref),
+        summary.ty,
+        summary.enclosing,
+    );
     TypeSummaryPayload {
         type_ref,
         type_text: summary.type_text,
@@ -1345,6 +1355,7 @@ fn alloc_type_summary_payload(
 fn alloc_type_summary_with_gap(
     snapshot: &mut SnapshotState,
     project_id: &str,
+    origins: &[String],
     summary: BoundaryTypeSummary,
     gaps: &mut Vec<GapItem>,
 ) -> TypeSummaryPayload {
@@ -1358,12 +1369,13 @@ fn alloc_type_summary_with_gap(
             summary.gap_at.clone(),
         ));
     }
-    alloc_type_summary_payload(snapshot, project_id, summary)
+    alloc_type_summary_payload(snapshot, project_id, origins, summary)
 }
 
 fn alloc_instantiated_params(
     snapshot: &mut SnapshotState,
     project_id: &str,
+    origins: &[String],
     params: Vec<tssae_tsrs_boundary::BoundaryInstantiatedParameter>,
 ) -> Vec<InstantiatedParameterPayload> {
     params
@@ -1372,7 +1384,12 @@ fn alloc_instantiated_params(
             index: param.index,
             parameter_name: param.parameter_name,
             is_rest: param.is_rest,
-            type_summary: alloc_type_summary_payload(snapshot, project_id, param.type_summary),
+            type_summary: alloc_type_summary_payload(
+                snapshot,
+                project_id,
+                origins,
+                param.type_summary,
+            ),
         })
         .collect()
 }
@@ -1384,23 +1401,57 @@ fn run_type_at_location(
     checker: &mut BoundaryChecker<'_>,
     targets: &[String],
 ) -> Result<Vec<TypeItem>, RpcErr> {
-    let mut nodes = Vec::with_capacity(targets.len());
-    for handle_id in targets {
-        let node = snapshot.get_syntax_node(project_id, handle_id)?;
-        nodes.push((handle_id.clone(), node));
-    }
-
-    let cwd = snapshot.cwd.clone();
-    let mut facade = BoundarySemanticFacade::new(&cwd, program, checker);
-    let summaries: Vec<_> = nodes
-        .into_iter()
-        .map(|(target_id, node)| (target_id, facade.type_at_location(node)))
-        .collect();
-
-    let mut items = Vec::with_capacity(summaries.len());
-    for (target_id, summary) in summaries {
-        let mut gaps = Vec::new();
-        let payload = alloc_type_summary_with_gap(snapshot, project_id, summary, &mut gaps);
+    let mut items = Vec::with_capacity(targets.len());
+    for target_id in targets.iter().cloned() {
+        let node = snapshot.get_syntax_node(project_id, &target_id)?;
+        let origins = &snapshot.handles[&target_id].source_projects.clone();
+        let candidates = source_results(snapshot, program, checker, origins, |owner, checker| {
+            let local = local_node(node, owner, origins)?;
+            let summary = {
+                let mut facade = BoundarySemanticFacade::new(&snapshot.cwd, owner, checker);
+                let mut summary = facade.type_at_location(local);
+                if origins.len() > 1 {
+                    facade.compare_type(&mut summary);
+                }
+                summary
+            };
+            Ok(summary)
+        })?;
+        let gap = disagreement(
+            &snapshot.cwd,
+            origins,
+            Some(node),
+            "type",
+            &candidates,
+            |summary| summary.comparison.clone().unwrap_or_default(),
+        );
+        let values = if origins.len() > 1 {
+            origins
+                .iter()
+                .zip(&candidates)
+                .map(|(origin, s)| {
+                    snapshot.alloc_type(project_id, std::slice::from_ref(origin), s.ty, s.enclosing)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let (summary, owner) = if gap.is_some() {
+            (
+                BoundarySemanticFacade::new(&snapshot.cwd, program, checker).unknown_type(),
+                &[][..],
+            )
+        } else {
+            (
+                candidates.into_iter().next().expect("source project"),
+                origins.as_slice(),
+            )
+        };
+        let mut gaps = gap.clone().into_iter().collect();
+        let mut payload =
+            alloc_type_summary_with_gap(snapshot, project_id, owner, summary, &mut gaps);
+        payload.type_ref =
+            snapshot.merge_checker_values(project_id, payload.type_ref, values, origins, gap);
         items.push(TypeItem {
             target: target_id,
             type_ref: payload.type_ref,
@@ -1415,88 +1466,6 @@ fn run_type_at_location(
     }
 
     Ok(items)
-}
-
-fn with_source_checker<T>(
-    snapshot: &SnapshotState,
-    program: BoundaryProgram,
-    checker: &mut BoundaryChecker<'_>,
-    origin: Option<&String>,
-    query: impl FnOnce(BoundaryProgram, &mut BoundaryChecker<'_>) -> T,
-) -> Result<T, RpcErr> {
-    let Some(origin) = origin.filter(|id| id.as_str() != program.config_name()) else {
-        return Ok(query(program, checker));
-    };
-    let project_id = tssae_tsrs_boundary::relative_to_cwd(&snapshot.cwd, origin);
-    let id = snapshot.project_ids.get(&project_id).ok_or_else(|| {
-        RpcErr::new(
-            "STALE_REFERENCE",
-            format!("Source project {project_id} is unavailable."),
-        )
-    })?;
-    let owner = snapshot
-        .snapshot_data
-        .get_program(id)
-        .map_err(|err| RpcErr::new("PROJECT_LOAD_ERROR", err))?;
-    Ok(owner.with_type_checker(|c| query(owner, c)))
-}
-
-/// A handle belongs to the SDK caller, while its checker belongs to the mapped source.
-/// Compare physical declaration spans only when several source projects remain possible.
-fn project_in_source<T>(
-    snapshot: &SnapshotState,
-    program: BoundaryProgram,
-    checker: &mut BoundaryChecker<'_>,
-    origins: &[String],
-    at: Option<BoundaryNode>,
-    mut query: impl FnMut(
-        BoundaryProgram,
-        &mut BoundaryChecker<'_>,
-    ) -> Result<(T, Option<BoundaryNode>), RpcErr>,
-) -> Result<(T, Option<GapItem>), RpcErr> {
-    if origins.is_empty() {
-        return Ok((query(program, checker)?.0, None));
-    }
-    let mut first = None;
-    let mut positions = Vec::new();
-    for origin in origins {
-        let (result, declaration) =
-            with_source_checker(snapshot, program, checker, Some(origin), &mut query)??;
-        if origins.len() > 1 {
-            positions.push(declaration.and_then(|n| n.relative_location(&snapshot.cwd)));
-        }
-        first.get_or_insert(result);
-    }
-    let gap = (!positions.windows(2).all(|w| w[0] == w[1])).then(|| {
-        let details = origins
-            .iter()
-            .zip(positions)
-            .map(|(p, loc)| {
-                let target = loc.map_or_else(
-                    || "unresolved".to_owned(),
-                    |l| format!("{}:{}:{}", l.file, l.line, l.column),
-                );
-                format!(
-                    "{} resolves to {target}",
-                    tssae_tsrs_boundary::relative_to_cwd(&snapshot.cwd, p)
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        GapItem::new(
-            "ambiguous-project-resolution",
-            format!("Projects disagree on the declaration: {details}."),
-            at.and_then(|n| n.relative_location(&snapshot.cwd)),
-        )
-    });
-    Ok((first.expect("non-empty source projects"), gap))
-}
-
-fn unavailable_projection_node() -> RpcErr {
-    RpcErr::new(
-        "STALE_REFERENCE",
-        "Source node is unavailable in its originating project.".to_owned(),
-    )
 }
 
 fn run_resolve_declarations(
@@ -1562,26 +1531,32 @@ fn run_resolve_declarations(
             }
             BoundaryDeclarationTarget::Signature(_, n) => n,
         };
-        let (resolved, gap) = project_in_source(
-            snapshot,
-            program,
-            checker,
-            &origins,
-            at,
-            |owner, checker| {
-                let local = if origins.is_empty() {
-                    target_input
-                } else {
-                    target_input
-                        .in_program(owner)
-                        .ok_or_else(unavailable_projection_node)?
-                };
-                let r = BoundarySemanticFacade::new(&cwd, owner, checker)
-                    .resolve_declaration(local, &facade_select);
-                let decl = r.primary_decl;
-                Ok((r, decl))
-            },
-        )?;
+        let candidates = source_results(snapshot, program, checker, &origins, |owner, checker| {
+            let entry = &snapshot.handles[&target_id];
+            let local = if !entry.checker_values.is_empty()
+                && matches!(target_input, BoundaryDeclarationTarget::Signature(..))
+            {
+                let idx = origins
+                    .iter()
+                    .position(|p| p == owner.config_name())
+                    .expect("source project");
+                let (sig, call) = snapshot.get_signature(project_id, &entry.checker_values[idx])?;
+                BoundaryDeclarationTarget::Signature(sig, call)
+            } else if origins.is_empty() {
+                target_input
+            } else {
+                target_input
+                    .in_program(owner)
+                    .ok_or_else(unavailable_projection_node)?
+            };
+            let r = BoundarySemanticFacade::new(&cwd, owner, checker)
+                .resolve_declaration(local, &facade_select);
+            Ok(r)
+        })?;
+        let gap = disagreement(&cwd, &origins, at, "declaration", &candidates, |r| {
+            describe_declaration(&cwd, r.primary_decl)
+        });
+        let resolved = candidates.into_iter().next().expect("source project");
         items.push(allocate_declaration_row(
             snapshot, project_id, target_id, &origins, select, resolved, gap,
         ));
@@ -1685,6 +1660,58 @@ struct AllocatedCallFields {
     return_type: ProjectedField<TypeSummaryPayload>,
 }
 
+type CallProjection = (BoundaryNode, Result<BoundaryCallProjection, NotACallError>);
+
+type CallableTypes<'a> = (
+    Option<&'a BoundaryTypeSummary>,
+    Option<&'a [tssae_tsrs_boundary::BoundaryInstantiatedParameter]>,
+);
+
+/// Combine checker-owned parameter and return types, keeping every candidate available
+/// when a consumer later asks about a property, union member or type argument.
+fn merge_callable_types(
+    snapshot: &mut SnapshotState,
+    project_id: &str,
+    origins: &[String],
+    result: Option<&mut TypeSummaryPayload>,
+    parameters: Option<&mut Vec<InstantiatedParameterPayload>>,
+    other: &[CallableTypes<'_>],
+) {
+    if other.is_empty() {
+        return;
+    }
+    let mut merge = |payload: &mut TypeSummaryPayload, types: Vec<&BoundaryTypeSummary>| {
+        let mut values = vec![payload.type_ref.clone()];
+        for (origin, ty) in origins.iter().skip(1).zip(types) {
+            values.push(snapshot.alloc_type(
+                project_id,
+                std::slice::from_ref(origin),
+                ty.ty,
+                ty.enclosing,
+            ));
+        }
+        payload.type_ref = snapshot.merge_checker_values(
+            project_id,
+            payload.type_ref.clone(),
+            values,
+            origins,
+            None,
+        );
+    };
+    if let Some(result) = result {
+        merge(result, other.iter().filter_map(|v| v.0).collect());
+    }
+    for (i, p) in parameters.into_iter().flatten().enumerate() {
+        merge(
+            &mut p.type_summary,
+            other
+                .iter()
+                .filter_map(|v| v.1?.get(i).map(|p| &p.type_summary))
+                .collect(),
+        );
+    }
+}
+
 fn allocate_call_fields(
     snapshot: &mut SnapshotState,
     project_id: &str,
@@ -1692,6 +1719,7 @@ fn allocate_call_fields(
     select: &CallSelect,
     fields: BoundaryCallProjection,
     origins: &[String],
+    others: &[CallProjection],
 ) -> AllocatedCallFields {
     let syntax = select
         .syntax
@@ -1731,17 +1759,17 @@ fn allocate_call_fields(
 
     let instantiated_parameter_types = fields
         .instantiated_parameter_types
-        .map(|params| alloc_instantiated_params(snapshot, project_id, params));
+        .map(|params| alloc_instantiated_params(snapshot, project_id, origins, params));
 
     let mut gaps = fields.gaps;
     let return_type = ProjectedField::from_option(
         select.return_type,
-        fields
-            .return_type
-            .map(|summary| alloc_type_summary_with_gap(snapshot, project_id, summary, &mut gaps)),
+        fields.return_type.map(|summary| {
+            alloc_type_summary_with_gap(snapshot, project_id, origins, summary, &mut gaps)
+        }),
     );
 
-    AllocatedCallFields {
+    let mut row = AllocatedCallFields {
         gaps,
         location: fields.location,
         syntax,
@@ -1751,7 +1779,83 @@ fn allocate_call_fields(
         arguments,
         instantiated_parameter_types,
         return_type,
+    };
+    if !others.is_empty() {
+        if let ProjectedField::Value(Some(id)) = &mut row.signature {
+            let mut values = vec![id.clone()];
+            for (origin, (node, other)) in origins.iter().skip(1).zip(others) {
+                if let Some(sig) = other.as_ref().ok().and_then(|v| v.signature) {
+                    values.push(snapshot.alloc_signature(
+                        project_id,
+                        sig,
+                        Some(*node),
+                        std::slice::from_ref(origin),
+                    ));
+                }
+            }
+            *id = snapshot.merge_checker_values(project_id, id.clone(), values, origins, None);
+        }
+        let other_types: Vec<_> = others
+            .iter()
+            .filter_map(|(_, r)| r.as_ref().ok())
+            .map(|f| {
+                (
+                    f.return_type.as_ref(),
+                    f.instantiated_parameter_types.as_deref(),
+                )
+            })
+            .collect();
+        let result = match &mut row.return_type {
+            ProjectedField::Value(t) => t.as_mut(),
+            ProjectedField::Omitted => None,
+        };
+        merge_callable_types(
+            snapshot,
+            project_id,
+            origins,
+            result,
+            row.instantiated_parameter_types.as_mut(),
+            &other_types,
+        );
     }
+    row
+}
+
+fn signature_identity(
+    mut facade: BoundarySemanticFacade<'_>,
+    local: BoundaryNode,
+    sig: Option<tssae_tsrs_boundary::BoundarySignature>,
+) -> Option<String> {
+    let sig = sig?;
+    let mut fields = facade.project_signature(
+        sig,
+        Some(local),
+        &FacadeSignatureSelect {
+            signature_text: true,
+            location: true,
+            return_type: true,
+            instantiated_parameter_types: Some(FacadeParameterIndexSelection::All(true)),
+            ..Default::default()
+        },
+    );
+    let location = fields
+        .location
+        .map_or_else(String::new, |l| format!("{}:{}-{}", l.file, l.start, l.end));
+    let mut parts = vec![format!(
+        "{} at {location}",
+        fields.signature_text.unwrap_or_default()
+    )];
+    for summary in fields.return_type.iter_mut().chain(
+        fields
+            .instantiated_parameter_types
+            .iter_mut()
+            .flatten()
+            .map(|p| &mut p.type_summary),
+    ) {
+        facade.compare_type(summary);
+        parts.extend(summary.comparison.take());
+    }
+    Some(parts.join(", "))
 }
 
 fn resolve_source_call(
@@ -1762,7 +1866,7 @@ fn resolve_source_call(
     origins: &[String],
     select: &FacadeCallSelect,
     known_call: bool,
-) -> Result<(BoundaryNode, Result<BoundaryCallProjection, NotACallError>), RpcErr> {
+) -> Result<(CallProjection, Vec<CallProjection>), RpcErr> {
     let mut compared = select.clone();
     let compare_target = origins.len() > 1
         && (select.callee_declaration
@@ -1770,44 +1874,114 @@ fn resolve_source_call(
             || select.return_type
             || select.instantiated_parameter_types.is_some());
     compared.callee_declaration |= compare_target;
-    let ((node, mut call), conflict) = project_in_source(
-        snapshot,
-        program,
-        checker,
-        origins,
-        Some(node),
-        |owner, checker| {
-            let local = if origins.is_empty() {
-                node
-            } else {
-                node.in_program(owner)
-                    .ok_or_else(unavailable_projection_node)?
-            };
+    let candidates = source_results(snapshot, program, checker, origins, |owner, checker| {
+        let local = local_node(node, owner, origins)?;
+        let (outcome, signature) = {
             let mut facade = BoundarySemanticFacade::new(&snapshot.cwd, owner, checker);
-            let outcome = if known_call {
+            let mut outcome = if known_call {
                 Ok(facade.project_call(local, &compared))
             } else {
                 facade.resolve_call(local, &compared)
             };
-            let decl = outcome
+            if origins.len() > 1
+                && let Ok(call) = &mut outcome
+            {
+                if let Some(ty) = &mut call.return_type {
+                    facade.compare_type(ty);
+                }
+                for param in call.instantiated_parameter_types.iter_mut().flatten() {
+                    facade.compare_type(&mut param.type_summary);
+                }
+            }
+            let sig = outcome
                 .as_ref()
                 .ok()
+                .and_then(|f| f.signature)
+                .filter(|_| origins.len() > 1 && select.signature);
+            (outcome, signature_identity(facade, local, sig))
+        };
+        Ok((local, outcome, signature))
+    })?;
+    Ok(merge_source_calls(
+        &snapshot.cwd,
+        origins,
+        node,
+        select,
+        candidates,
+    ))
+}
+
+type SourceCall = (
+    BoundaryNode,
+    Result<BoundaryCallProjection, NotACallError>,
+    Option<String>,
+);
+fn merge_source_calls(
+    cwd: &str,
+    origins: &[String],
+    node: BoundaryNode,
+    select: &FacadeCallSelect,
+    candidates: Vec<SourceCall>,
+) -> (CallProjection, Vec<CallProjection>) {
+    let compare = |subject, describe: &dyn Fn(&_) -> String| {
+        disagreement(cwd, origins, Some(node), subject, &candidates, describe)
+    };
+    let decl_gap = compare("declaration", &|(_, r, _)| {
+        describe_declaration(
+            cwd,
+            r.as_ref()
+                .ok()
                 .and_then(|f| f.callee_declaration)
-                .map(|(d, _)| d);
-            Ok(((local, outcome), decl))
-        },
-    )?;
-    if let (Ok(fields), Some(conflict)) = (&mut call, conflict) {
-        fields.gaps = vec![conflict];
-        fields.callee_declaration = None;
-        fields.signature = None;
-        fields.return_type = None;
-        fields.instantiated_parameter_types = select
-            .instantiated_parameter_types
-            .as_ref()
-            .map(|_| Vec::new());
+                .map(|(n, _)| n),
+        )
+    });
+    let sig_gap = compare("signature", &|(_, _, s)| s.clone().unwrap_or_default());
+    let type_gap = compare("return type", &|(_, r, _)| {
+        r.as_ref()
+            .ok()
+            .and_then(|f| f.return_type.as_ref())
+            .and_then(|s| s.comparison.clone())
+            .unwrap_or_default()
+    });
+    let param_gap = compare("parameter types", &|(_, r, _)| {
+        r.as_ref()
+            .ok()
+            .and_then(|f| f.instantiated_parameter_types.as_ref())
+            .map_or_else(String::new, |p| {
+                p.iter()
+                    .filter_map(|p| p.type_summary.comparison.as_deref())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+    });
+    let mut candidates = candidates.into_iter();
+    let (node, mut call, _) = candidates.next().expect("source project");
+    if let Ok(fields) = &mut call {
+        if decl_gap.is_some() {
+            fields.callee_declaration = None;
+        }
+        if decl_gap.is_some() || sig_gap.is_some() {
+            fields.signature = None;
+        }
+        if type_gap.is_some() {
+            fields.return_type = None;
+        }
+        if param_gap.is_some() {
+            fields.instantiated_parameter_types = select
+                .instantiated_parameter_types
+                .as_ref()
+                .map(|_| Vec::new());
+        }
+        if let Some(gap) = decl_gap
+            .filter(|_| select.callee_declaration || select.signature)
+            .or(sig_gap)
+            .or(type_gap)
+            .or(param_gap)
+        {
+            fields.gaps.push(gap);
+        }
     }
-    Ok((node, call))
+    ((node, call), candidates.map(|(n, r, _)| (n, r)).collect())
 }
 
 fn run_resolve_calls(
@@ -1823,7 +1997,7 @@ fn run_resolve_calls(
     for target_id in targets.iter().cloned() {
         let node = snapshot.get_syntax_node(project_id, &target_id)?;
         let origins = snapshot.handles[&target_id].source_projects.clone();
-        let (node, outcome) = resolve_source_call(
+        let ((node, outcome), others) = resolve_source_call(
             snapshot,
             program,
             checker,
@@ -1872,8 +2046,9 @@ fn run_resolve_calls(
             }
             Ok(fields) => {
                 let call_ref = snapshot.alloc_source_call(project_id, node, &origins);
-                let allocated =
-                    allocate_call_fields(snapshot, project_id, node, select, fields, &origins);
+                let allocated = allocate_call_fields(
+                    snapshot, project_id, node, select, fields, &origins, &others,
+                );
                 items.push(CallResolutionRow {
                     target: target_id,
                     call: Some(call_ref),
@@ -1907,7 +2082,7 @@ fn run_project_calls(
     for call_id in targets.iter().cloned() {
         let node = snapshot.get_call_node(project_id, &call_id)?;
         let origins = snapshot.handles[&call_id].source_projects.clone();
-        let (node, call) = resolve_source_call(
+        let ((node, call), others) = resolve_source_call(
             snapshot,
             program,
             checker,
@@ -1917,7 +2092,9 @@ fn run_project_calls(
             true,
         )?;
         let fields = call.map_err(|_| unavailable_projection_node())?;
-        let allocated = allocate_call_fields(snapshot, project_id, node, select, fields, &origins);
+        let allocated = allocate_call_fields(
+            snapshot, project_id, node, select, fields, &origins, &others,
+        );
         items.push(CallProjectionRow {
             call: call_id,
             gaps: allocated.gaps,
@@ -1935,6 +2112,45 @@ fn run_project_calls(
     Ok(items)
 }
 
+impl SignatureSelect {
+    fn to_facade(&self) -> FacadeSignatureSelect {
+        FacadeSignatureSelect {
+            signature_text: self.signature_text,
+            declaration: self.declaration,
+            location: self.location,
+            syntax: self.syntax || self.documentation,
+            parameters: self.parameters,
+            min_argument_count: self.min_argument_count,
+            has_rest_parameter: self.has_rest_parameter,
+            instantiated_parameter_types: self
+                .instantiated_parameter_types
+                .as_ref()
+                .map(ParameterIndexSelection::to_facade),
+            return_type: self.return_type,
+            is_instantiated: self.is_instantiated,
+        }
+    }
+}
+
+fn allocate_signature_parameters(
+    snapshot: &mut SnapshotState,
+    project_id: &str,
+    origins: &[String],
+    params: Vec<tssae_tsrs_boundary::BoundarySignatureParameter>,
+) -> Vec<SignatureParameterPayload> {
+    params
+        .into_iter()
+        .map(|param| SignatureParameterPayload {
+            name: param.name,
+            declaration: param.declaration_node.map(|d| {
+                snapshot.alloc_source_declaration(project_id, d, Some(param.symbol), origins)
+            }),
+            optional: param.optional,
+            rest: param.rest,
+        })
+        .collect()
+}
+
 fn run_project_signatures(
     snapshot: &mut SnapshotState,
     project_id: &str,
@@ -1943,40 +2159,26 @@ fn run_project_signatures(
     targets: &[String],
     select: &SignatureSelect,
 ) -> Result<Vec<SignatureProjectionRow>, RpcErr> {
-    let facade_select = FacadeSignatureSelect {
-        signature_text: select.signature_text,
-        declaration: select.declaration,
-        location: select.location,
-        syntax: select.syntax || select.documentation,
-        parameters: select.parameters,
-        min_argument_count: select.min_argument_count,
-        has_rest_parameter: select.has_rest_parameter,
-        instantiated_parameter_types: select
-            .instantiated_parameter_types
-            .as_ref()
-            .map(ParameterIndexSelection::to_facade),
-        return_type: select.return_type,
-        is_instantiated: select.is_instantiated,
-    };
-
+    let facade_select = select.to_facade();
     let cwd = snapshot.cwd.clone();
     let mut items = Vec::with_capacity(targets.len());
     for sig_id in targets.iter().cloned() {
-        let (sig, call_node) = snapshot.get_signature(project_id, &sig_id)?;
-        let origins = snapshot.handles[&sig_id].source_projects.clone();
-        let fields = with_source_checker(
-            snapshot,
-            program,
-            checker,
-            origins.first(),
-            |owner, checker| {
-                BoundarySemanticFacade::new(&cwd, owner, checker).project_signature(
-                    sig,
-                    call_node,
-                    &facade_select,
+        let entry = snapshot.get_entry(project_id, &sig_id)?;
+        let origins = entry.source_projects.clone();
+        let mut candidates =
+            source_results(snapshot, program, checker, &origins, |owner, checker| {
+                let (sig, call_node) = snapshot
+                    .get_signature(project_id, entry.checker_id(owner.config_name(), &sig_id))?;
+                Ok(
+                    BoundarySemanticFacade::new(&cwd, owner, checker).project_signature(
+                        sig,
+                        call_node,
+                        &facade_select,
+                    ),
                 )
-            },
-        )?;
+            })?
+            .into_iter();
+        let fields = candidates.next().expect("source project");
         let declaration = ProjectedField::from_option(
             select.declaration,
             fields.declaration.map(|(decl, sym)| {
@@ -1989,31 +2191,35 @@ fn run_project_signatures(
                 .syntax_node
                 .map(|decl| snapshot.alloc_source_syntax(project_id, decl, &origins))
         });
-        let parameters = fields.parameters.map(|params| {
-            params
-                .into_iter()
-                .map(|param| SignatureParameterPayload {
-                    name: param.name,
-                    declaration: param.declaration_node.map(|d| {
-                        snapshot.alloc_source_declaration(
-                            project_id,
-                            d,
-                            Some(param.symbol),
-                            &origins,
-                        )
-                    }),
-                    optional: param.optional,
-                    rest: param.rest,
-                })
-                .collect()
-        });
-        let instantiated_parameter_types = fields
+        let parameters = fields
+            .parameters
+            .map(|params| allocate_signature_parameters(snapshot, project_id, &origins, params));
+        let mut instantiated_parameter_types = fields
             .instantiated_parameter_types
-            .map(|params| alloc_instantiated_params(snapshot, project_id, params));
+            .map(|params| alloc_instantiated_params(snapshot, project_id, &origins, params));
         let mut gaps = fields.gaps;
-        let return_type = fields
-            .return_type
-            .map(|summary| alloc_type_summary_with_gap(snapshot, project_id, summary, &mut gaps));
+        let mut return_type = fields.return_type.map(|summary| {
+            alloc_type_summary_with_gap(snapshot, project_id, &origins, summary, &mut gaps)
+        });
+
+        let others: Vec<_> = candidates.collect();
+        let other_types: Vec<_> = others
+            .iter()
+            .map(|f| {
+                (
+                    f.return_type.as_ref(),
+                    f.instantiated_parameter_types.as_deref(),
+                )
+            })
+            .collect();
+        merge_callable_types(
+            snapshot,
+            project_id,
+            &origins,
+            return_type.as_mut(),
+            instantiated_parameter_types.as_mut(),
+            &other_types,
+        );
 
         let documentation = select.documentation.then(|| {
             let Some(node) = fields.syntax_node else {
@@ -2045,6 +2251,106 @@ fn run_project_signatures(
     Ok(items)
 }
 
+fn allocate_member_types(
+    snapshot: &mut SnapshotState,
+    project_id: &str,
+    origins: &[String],
+    enclosing: Option<BoundaryNode>,
+    members: Vec<tssae_tsrs_boundary::BoundaryType>,
+    others: &[tssae_tsrs_boundary::BoundaryTypeProjection],
+    arguments: bool,
+) -> Vec<String> {
+    members
+        .into_iter()
+        .enumerate()
+        .map(|(i, child)| {
+            let first = snapshot.alloc_type(
+                project_id,
+                origins.first().map_or(&[], std::slice::from_ref),
+                child,
+                enclosing,
+            );
+            let mut values = vec![first.clone()];
+            for (origin, peer) in origins.iter().skip(1).zip(others) {
+                let list = if arguments {
+                    &peer.type_arguments
+                } else {
+                    &peer.union_member_types
+                };
+                if let Some(member) = list.as_ref().and_then(|list| list.get(i)) {
+                    values.push(snapshot.alloc_type(
+                        project_id,
+                        std::slice::from_ref(origin),
+                        *member,
+                        peer.summary.enclosing,
+                    ));
+                }
+            }
+            snapshot.merge_checker_values(project_id, first, values, origins, None)
+        })
+        .collect()
+}
+impl TypeSelect {
+    const fn to_facade(&self) -> FacadeTypeSelect {
+        FacadeTypeSelect {
+            type_text: self.type_text,
+            is_union: self.is_union,
+            is_intersection: self.is_intersection,
+            is_literal: self.is_literal,
+            literal_value: self.literal_value,
+            union_members: self.union_members,
+            union_member_types: self.union_member_types,
+            properties: self.properties,
+            type_arguments: self.type_arguments,
+        }
+    }
+}
+
+fn merge_type_projections(
+    cwd: &str,
+    origins: &[String],
+    enclosing: Option<BoundaryNode>,
+    candidates: &[tssae_tsrs_boundary::BoundaryTypeProjection],
+    gaps: &mut Vec<GapItem>,
+) -> (bool, bool, bool) {
+    let property_gap = disagreement(
+        cwd,
+        origins,
+        enclosing,
+        "type properties",
+        candidates,
+        |f| {
+            f.properties
+                .iter()
+                .flatten()
+                .map(|p| {
+                    format!(
+                        "{} ({}, {})",
+                        p.name,
+                        p.optional,
+                        describe_declaration(cwd, p.declaration_node)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        },
+    );
+    let has_property_gap = property_gap.is_some();
+    gaps.extend(property_gap);
+    let mut differs =
+        |subject, field: fn(&tssae_tsrs_boundary::BoundaryTypeProjection) -> String| {
+            let gap = disagreement(cwd, origins, enclosing, subject, candidates, field);
+            let differs = gap.is_some();
+            gaps.extend(gap);
+            differs
+        };
+    (
+        has_property_gap,
+        differs("union members", |f| f.member_types.clone()),
+        differs("type arguments", |f| f.argument_types.clone()),
+    )
+}
+
 fn run_project_types(
     snapshot: &mut SnapshotState,
     project_id: &str,
@@ -2053,41 +2359,36 @@ fn run_project_types(
     targets: &[String],
     select: &TypeSelect,
 ) -> Result<Vec<TypeProjectionRow>, RpcErr> {
-    let mut type_entries = Vec::with_capacity(targets.len());
-    for handle_id in targets {
-        let (ty, enclosing) = snapshot.get_type_entry(project_id, handle_id)?;
-        type_entries.push((handle_id.clone(), ty, enclosing));
-    }
-
-    let facade_select = FacadeTypeSelect {
-        type_text: select.type_text,
-        is_union: select.is_union,
-        is_intersection: select.is_intersection,
-        is_literal: select.is_literal,
-        literal_value: select.literal_value,
-        union_members: select.union_members,
-        union_member_types: select.union_member_types,
-        properties: select.properties,
-        type_arguments: select.type_arguments,
-    };
-
+    let facade_select = select.to_facade();
     let cwd = snapshot.cwd.clone();
-    let mut facade = BoundarySemanticFacade::new(&cwd, program, checker);
-    let projected: Vec<_> = type_entries
-        .into_iter()
-        .map(|(type_id, ty, enclosing)| {
-            (
-                type_id,
-                enclosing,
-                facade.project_type(ty, enclosing, &facade_select),
+    let mut items = Vec::with_capacity(targets.len());
+    for type_id in targets.iter().cloned() {
+        let (_, enclosing) = snapshot.get_type_entry(project_id, &type_id)?;
+        let origins = &snapshot.handles[&type_id].source_projects.clone();
+        let entry = &snapshot.handles[&type_id];
+        let mut gaps: Vec<_> = entry.ambiguity.clone().into_iter().collect();
+        let candidates = source_results(snapshot, program, checker, origins, |owner, checker| {
+            let (ty, enclosing) = snapshot
+                .get_type_entry(project_id, entry.checker_id(owner.config_name(), &type_id))?;
+            Ok(
+                BoundarySemanticFacade::new(&cwd, owner, checker).project_type(
+                    ty,
+                    enclosing,
+                    &facade_select,
+                    origins.len() > 1,
+                ),
             )
-        })
-        .collect();
-
-    let mut items = Vec::with_capacity(projected.len());
-    for (type_id, enclosing, proj) in projected {
-        let summary = proj.summary;
-        let mut gaps = Vec::new();
+        })?;
+        let (has_property_gap, has_member_gap, has_argument_gap) =
+            merge_type_projections(&cwd, origins, enclosing, &candidates, &mut gaps);
+        let mut candidates = candidates.into_iter();
+        let proj = candidates.next().expect("source project");
+        let others: Vec<_> = candidates.collect();
+        let summary = if entry.ambiguity.is_some() {
+            BoundarySemanticFacade::new(&cwd, program, checker).unknown_type()
+        } else {
+            proj.summary
+        };
         if summary.is_unresolved {
             gaps.push(GapItem::from_reason(
                 UnknownReason::UnresolvedType,
@@ -2099,29 +2400,31 @@ fn run_project_types(
             ));
         }
 
-        let union_member_types = proj.union_member_types.map(|members| {
-            members
-                .into_iter()
-                .map(|member| snapshot.alloc_type(project_id, member, enclosing))
-                .collect()
+        let union_member_types = proj.union_member_types.map(|m| {
+            if has_member_gap {
+                return Vec::new();
+            }
+            allocate_member_types(snapshot, project_id, origins, enclosing, m, &others, false)
         });
-
+        let type_arguments = proj.type_arguments.map(|m| {
+            if has_argument_gap {
+                return Vec::new();
+            }
+            allocate_member_types(snapshot, project_id, origins, enclosing, m, &others, true)
+        });
         let properties = proj.properties.map(|props| {
+            if has_property_gap {
+                return Vec::new();
+            }
             props
                 .into_iter()
                 .map(|prop| TypePropertyPayload {
                     name: prop.name,
                     optional: prop.optional,
-                    declaration: prop
-                        .declaration_node
-                        .map(|d| snapshot.alloc_declaration(project_id, d, Some(prop.symbol))),
+                    declaration: prop.declaration_node.map(|d| {
+                        snapshot.alloc_source_declaration(project_id, d, Some(prop.symbol), origins)
+                    }),
                 })
-                .collect()
-        });
-
-        let type_arguments = proj.type_arguments.map(|args| {
-            args.into_iter()
-                .map(|arg_ty| snapshot.alloc_type(project_id, arg_ty, enclosing))
                 .collect()
         });
 
@@ -2152,52 +2455,79 @@ fn run_is_assignable_to(
     checker: &mut BoundaryChecker<'_>,
     pairs: &[AssignabilityPairInput],
 ) -> Result<Vec<AssignabilityRow>, RpcErr> {
-    let mut resolved = Vec::with_capacity(pairs.len());
+    let mut items = Vec::with_capacity(pairs.len());
     for pair in pairs {
-        let (source_ty, source_enclosing) = snapshot.get_type_entry(project_id, &pair.source)?;
-        let (target_ty, target_enclosing) = snapshot.get_type_entry(project_id, &pair.target)?;
-        resolved.push((
-            pair.source.clone(),
-            pair.target.clone(),
-            source_ty,
-            target_ty,
-            source_enclosing.or(target_enclosing),
-        ));
-    }
-
-    let cwd = snapshot.cwd.clone();
-    let outcomes: Vec<_> = {
-        let mut facade = BoundarySemanticFacade::new(&cwd, program, checker);
-        resolved
-            .into_iter()
-            .map(|(source_id, target_id, source_ty, target_ty, enclosing)| {
-                (
-                    source_id,
-                    target_id,
-                    facade.is_assignable_to(source_ty, target_ty, enclosing),
-                )
-            })
-            .collect()
-    };
-
-    let mut items = Vec::with_capacity(outcomes.len());
-    for (source_id, target_id, outcome) in outcomes {
+        let mut operands = Vec::new();
         let mut gaps = Vec::new();
-        if outcome.has_unresolved_type {
-            gaps.push(GapItem::from_reason(
-                UnknownReason::UnresolvedType,
-                "Assignability check involves an error or unresolved type.".to_string(),
-                outcome.gap_at,
+        for id in [&pair.source, &pair.target] {
+            let value = snapshot.get_type_entry(project_id, id)?;
+            let entry = &snapshot.handles[id];
+            gaps.extend(entry.ambiguity.clone());
+            let mut locals = std::collections::BTreeMap::new();
+            if entry.source_projects.is_empty() {
+                locals.insert(program.config_name(), value);
+            } else {
+                for (index, owner) in entry.source_projects.iter().enumerate() {
+                    let local = if let Some(id) = entry.checker_values.get(index) {
+                        snapshot.get_type_entry(project_id, id)?
+                    } else {
+                        value
+                    };
+                    locals.insert(owner.as_str(), local);
+                }
+            }
+            operands.push(locals);
+        }
+        let mut outcomes = Vec::new();
+        let mut origins = Vec::new();
+        for (name, (from, scope)) in &operands[0] {
+            if let Some((to, other_scope)) = operands[1].get(name) {
+                let owner = (*name).to_owned();
+                let result =
+                    with_source_checker(snapshot, program, checker, Some(&owner), |p, c| {
+                        BoundarySemanticFacade::new(&snapshot.cwd, p, c).is_assignable_to(
+                            *from,
+                            *to,
+                            scope.or(*other_scope),
+                        )
+                    })?;
+                if result.has_unresolved_type {
+                    gaps.push(GapItem::from_reason(
+                        UnknownReason::UnresolvedType,
+                        "Assignability check involves an error or unresolved type.".to_owned(),
+                        result.gap_at,
+                    ));
+                }
+                origins.push(owner);
+                outcomes.push(result.assignable);
+            }
+        }
+        if outcomes.is_empty() {
+            gaps.push(GapItem::new(
+                "ambiguous-project-resolution",
+                "The types have no common compiler project for assignability.".to_owned(),
+                None,
             ));
+        } else if let Some(gap) = disagreement(
+            &snapshot.cwd,
+            &origins,
+            None,
+            "assignability",
+            &outcomes,
+            ToString::to_string,
+        ) {
+            gaps.push(gap);
         }
         items.push(AssignabilityRow {
-            source: source_id,
-            target: target_id,
-            assignable: outcome.assignable,
+            source: pair.source.clone(),
+            target: pair.target.clone(),
+            assignable: outcomes.first() == Some(&true)
+                && !gaps
+                    .iter()
+                    .any(|g| g.kind == "ambiguous-project-resolution"),
             gaps,
         });
     }
-
     Ok(items)
 }
 

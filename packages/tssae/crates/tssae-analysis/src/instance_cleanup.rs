@@ -113,6 +113,7 @@ pub struct TargetInstanceCleanupResultData {
 /// Scope-level `instanceCleanup` result over IR.
 #[derive(Clone, Debug)]
 pub struct InstanceCleanupScopeOutcome {
+    pub visited_files: FxHashSet<FileId>,
     pub resolved_functions: Vec<SyntaxId>,
     pub target_results: Vec<TargetInstanceCleanupResultData>,
     pub disposed_instances: Vec<CleanupSiteData>,
@@ -549,6 +550,7 @@ impl CleanupAnalyzer<'_> {
         };
         if self.conflict.is_some() {
             return InstanceCleanupScopeOutcome {
+                visited_files: FxHashSet::default(),
                 resolved_functions: Vec::new(),
                 target_results: Vec::new(),
                 disposed_instances: Vec::new(),
@@ -610,6 +612,7 @@ impl CleanupAnalyzer<'_> {
         }
 
         InstanceCleanupScopeOutcome {
+            visited_files: visited_collect.keys().map(|(ir, _)| ir.file).collect(),
             resolved_functions,
             target_results,
             disposed_instances: dedup_sites(scope_disposals),

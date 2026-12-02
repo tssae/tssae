@@ -8,11 +8,12 @@ use std::{
 use rustc_hash::FxHashMap;
 use serde_json::Value;
 use tsrs_ast::{
-    Kind, Node, NodeFlags, SourceFile, Symbol, SymbolFlags, get_source_file_of_node,
-    is_function_like_declaration,
+    Kind, ModifierFlags, Node, NodeFlags, SourceFile, Symbol, SymbolFlags,
+    get_combined_modifier_flags, get_source_file_of_node, is_function_like_declaration,
 };
 use tsrs_checker::{
-    LiteralValue, Signature, Type, TypeDataTag, TypeFlags, TypeFormatFlags, TypePredicateKind,
+    LiteralValue, ObjectFlags, Signature, Type, TypeDataTag, TypeFlags, TypeFormatFlags,
+    TypePredicateKind,
 };
 use tsrs_compiler::{CheckerHandle, Program};
 use tsrs_core::{P, resolve_project_reference_path};
@@ -377,32 +378,100 @@ impl<'a> SemanticFacade<'a> {
 
     /// A display alias alone can hide different declarations or property types in two programs.
     pub fn comparison_type(&mut self, ty: P<Type>, enclosing: Option<P<Node>>) -> String {
+        self.describe_type_members(ty, enclosing, &mut Vec::new())
+    }
+
+    fn describe_type_members(
+        &mut self,
+        ty: P<Type>,
+        enclosing: Option<P<Node>>,
+        path: &mut Vec<P<Type>>,
+    ) -> String {
+        if let Some(index) = path.iter().position(|prev| *prev == ty) {
+            return format!("recursive type at depth {index}");
+        }
+        // Some recursive generic declarations manufacture a fresh instantiation at each step.
+        if path.len() >= 64 {
+            return format!(
+                "unresolved recursive type in {}",
+                self.program.command_line().get().config_name()
+            );
+        }
         let flags = TypeFormatFlags::NoTruncation | TypeFormatFlags::InTypeAlias;
         let mut label = self
             .checker
             .type_to_string_ex_exported(ty, enclosing, flags, None);
-        let Some(symbol) = ty.symbol().filter(|s| {
-            s.flags()
-                .intersects(SymbolFlags::Class | SymbolFlags::Interface)
-        }) else {
-            return label;
-        };
-        if let Some(at) = symbol
-            .declarations()
-            .first()
-            .and_then(|d| node_location_relative(self.cwd, *d))
+        if !ty
+            .flags()
+            .intersects(TypeFlags::Object | TypeFlags::Union | TypeFlags::Intersection)
         {
-            let _ = write!(label, " at {}:{}:{}", at.file, at.line, at.column);
+            return label;
         }
-        for property in self.checker.get_properties_of_type_exported(ty).to_vec() {
-            let name = property.name();
-            if let Some(member) = self.checker.get_type_of_property_of_type_exported(ty, name) {
-                let text = self
-                    .checker
-                    .type_to_string_ex_exported(member, enclosing, flags, None);
-                let _ = write!(label, ", {name}: {text}");
+        path.push(ty);
+        if ty.is_union() || ty.is_intersection() {
+            let mut members: Vec<_> = ty
+                .types()
+                .iter()
+                .map(|t| self.describe_type_members(*t, enclosing, path))
+                .collect();
+            members.sort_unstable();
+            let _ = write!(label, " [{}]", members.join(", "));
+        } else {
+            let declaration = ty.symbol().and_then(|s| s.declarations().first().copied());
+            if let Some(at) = ty
+                .symbol()
+                .filter(|s| {
+                    s.flags()
+                        .intersects(SymbolFlags::Class | SymbolFlags::Interface)
+                })
+                .and(declaration)
+                .and_then(|d| node_location_relative(self.cwd, d))
+            {
+                let _ = write!(label, " at {}:{}-{}", at.file, at.start, at.end);
+            }
+            if ty.object_flags().intersects(ObjectFlags::Reference) {
+                for argument in self.checker.get_type_arguments_exported(ty).to_vec() {
+                    let child = self.describe_type_members(argument, enclosing, path);
+                    let _ = write!(label, " <{child}>");
+                }
+            }
+            let is_library = declaration
+                .and_then(get_source_file_of_node)
+                .is_some_and(|sf| self.program.is_source_file_default_library(sf.path()));
+            if !is_library {
+                let mut properties = self.checker.get_properties_of_type_exported(ty).to_vec();
+                properties.sort_by(|a, b| a.name().cmp(b.name()));
+                for property in properties {
+                    let name = property.name();
+                    if let Some(member) =
+                        self.checker.get_type_of_property_of_type_exported(ty, name)
+                    {
+                        let child = self.describe_type_members(member, enclosing, path);
+                        let optional = if property.flags().intersects(SymbolFlags::Optional) {
+                            "?"
+                        } else {
+                            ""
+                        };
+                        let _ = write!(label, ", {name}{optional}: {child}");
+                        if let Some(at) = property
+                            .declarations()
+                            .iter()
+                            .copied()
+                            .find(|d| {
+                                get_combined_modifier_flags(*d)
+                                    .intersects(ModifierFlags::Private | ModifierFlags::Protected)
+                                    || d.name()
+                                        .is_some_and(|n| n.kind() == Kind::PrivateIdentifier)
+                            })
+                            .and_then(|d| node_location_relative(self.cwd, d))
+                        {
+                            let _ = write!(label, " at {}:{}-{}", at.file, at.start, at.end);
+                        }
+                    }
+                }
             }
         }
+        path.pop();
         label
     }
 
@@ -857,7 +926,7 @@ impl<'a> SemanticFacade<'a> {
         });
 
         let type_arguments = select.type_arguments.then(|| {
-            if ty.try_as_type_reference().is_some() {
+            if ty.object_flags().intersects(ObjectFlags::Reference) {
                 self.checker.get_type_arguments_exported(ty).to_vec()
             } else {
                 Vec::new()

@@ -1,7 +1,12 @@
 import { z } from "zod";
 
+const message = "Expected a name";
+const errorOptions = { error: message };
+
 export const stringSchema = z.object({
   chained: z.string().trim().min(1),
+  errorMessage: z.string(message).trim().min(1),
+  errorOptions: z.string(errorOptions).trim().min(1),
   length: z.string().min(1),
   trimmed: z.string().trim(),
   formatted: z.string().email(),
@@ -30,8 +35,19 @@ function dynamicField() {
 interface LabelValidator extends z.coerce.ZodCoercedString {}
 const label: LabelValidator = z.coerce.string();
 
+const coerceOptions = { error: message, coerce: true };
+const changedOptions = { error: message };
+Object.assign(changedOptions, { coerce: true });
+
 export const mixedSchema = z.object({
   known: z.string().trim(),
+  coerceOptions: z.string(coerceOptions).trim().default("fallback"),
+  changedOptions: z.string(changedOptions).trim(),
+  overwrittenDefault: z
+    .string()
+    .trim()
+    .overwrite((text) => JSON.parse(text))
+    .default("fallback"),
   customOptional: custom.trim().optional(),
   nonoptionalTransform: z
     .string()

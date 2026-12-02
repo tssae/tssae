@@ -1077,6 +1077,111 @@ impl<'a> SemanticModelBridge<'a> {
         }
     }
 
+    /// Chooses a checker for a mapped scope, retaining a located gap when the
+    /// body uses an import with different declarations in its candidate projects.
+    fn source_scope_program(
+        &self,
+        node: P<Node>,
+        owners: &[&'static Program],
+    ) -> Result<&'static Program, GapItem> {
+        fn visit(
+            cwd: &str,
+            checker: &mut CheckerHandle,
+            node: P<Node>,
+            uses: &mut Vec<(P<Node>, Option<DiagnosticLocation>)>,
+        ) {
+            if node.kind() == Kind::Identifier
+                && let Some(sym) = get_symbol_at_location_safe(checker, node)
+                && sym.flags().intersects(SymbolFlags::Alias)
+            {
+                let declaration = resolve_symbol_for_node(checker, node).primary_decl;
+                uses.push((
+                    node,
+                    declaration.and_then(|decl| node_location_relative(cwd, decl)),
+                ));
+            }
+            node.for_each_child(&mut |n| {
+                visit(cwd, checker, n, uses);
+                false
+            });
+        }
+        let Some(&first) = owners.first() else {
+            return Ok(self.program);
+        };
+        if owners.len() > 1 {
+            let mut previous: Option<Vec<(P<Node>, Option<DiagnosticLocation>)>> = None;
+            for &owner in owners {
+                let local =
+                    crate::impl_resolution::node_in_program(node, owner).ok_or_else(|| {
+                        GapItem::from_reason(
+                            UnknownReason::MissingSourceFile,
+                            "Shared scope is unavailable in the source project.".to_owned(),
+                            node_location_relative(self.cwd, node),
+                        )
+                    })?;
+                let uses = crate::boundary::BoundaryProgram(owner).with_type_checker(|c| {
+                    let mut uses = Vec::new();
+                    visit(self.cwd, c.0, local, &mut uses);
+                    uses
+                });
+                if let Some(initial) = &previous {
+                    for ((reference, initial), (_, other)) in std::iter::zip(initial, &uses) {
+                        if initial != other {
+                            let target = |l: &Option<DiagnosticLocation>| {
+                                l.as_ref().map_or_else(
+                                    || "unresolved".to_owned(),
+                                    |l| format!("{}:{}:{}", l.file, l.line, l.column),
+                                )
+                            };
+                            return Err(GapItem::new(
+                                "ambiguous-project-resolution",
+                                format!(
+                                    "Projects disagree on the target of '{}': {} resolves to {}, {} resolves to {}.",
+                                    node_text(*reference).unwrap_or_default(),
+                                    relative_to_cwd(self.cwd, first.command_line().config_name()),
+                                    target(initial),
+                                    relative_to_cwd(self.cwd, owner.command_line().config_name()),
+                                    target(other)
+                                ),
+                                node_location_relative(self.cwd, *reference),
+                            ));
+                        }
+                    }
+                } else {
+                    previous = Some(uses);
+                }
+            }
+        }
+        Ok(first)
+    }
+
+    pub(crate) fn intern_source_scope(
+        &self,
+        node: P<Node>,
+        origins: &[String],
+    ) -> Result<Option<SyntaxId>, GapItem> {
+        if origins.is_empty() {
+            return Ok(self.intern_syntax(node));
+        }
+        let owners: Vec<_> = origins
+            .iter()
+            .filter_map(|id| {
+                self.workspace_programs
+                    .iter()
+                    .copied()
+                    .find(|p| p.command_line().config_name() == id)
+            })
+            .collect();
+        let owner = self.source_scope_program(node, &owners)?;
+        let Some(local) = crate::impl_resolution::node_in_program(node, owner) else {
+            return Ok(None);
+        };
+        if let Some(sf) = get_source_file_of_node(local) {
+            self.source_programs.borrow_mut().insert(sf, owner);
+        }
+        Ok(self.intern_syntax(local))
+    }
+
     fn program_for_node(&self, node: P<Node>) -> &'static Program {
         let Some(sf) = get_source_file_of_node(node) else {
             return self.program;
@@ -1085,7 +1190,7 @@ impl<'a> SemanticModelBridge<'a> {
     }
 
     pub(crate) fn program_for_source_file(&self, sf: P<SourceFile>) -> &'static Program {
-        if self.workspace_programs.is_empty() {
+        if self.workspace_programs.len() <= 1 {
             return self.program;
         }
         self.source_programs
@@ -1636,8 +1741,25 @@ impl SemanticModelBridge<'_> {
         match outcome {
             FacadeImplementationOutcome::Resolved(mut target) => {
                 if let Some(sf) = get_source_file_of_node(target.declaration_node) {
-                    let owner =
-                        self.implementation_program(caller, sf, target.declaration_output.as_ref());
+                    let owners = crate::impl_resolution::implementation_owners(
+                        caller,
+                        sf,
+                        target.declaration_output.as_ref(),
+                        &self.workspace_programs,
+                    );
+                    let owner = match self.source_scope_program(
+                        target.fn_node.unwrap_or(target.declaration_node),
+                        &owners,
+                    ) {
+                        Ok(owner) => owner,
+                        Err(gap) => {
+                            return ImplementationFact::Inconclusive {
+                                declaration_file: target.declaration_file,
+                                gaps: vec![gap],
+                                evidence: Vec::new(),
+                            };
+                        }
+                    };
                     if let Some(local) =
                         crate::impl_resolution::node_in_program(target.declaration_node, owner)
                         && local != target.declaration_node
@@ -1976,7 +2098,14 @@ impl SemanticModel for SemanticModelBridge<'_> {
         };
 
         let context = call_node.unwrap_or(target_node);
-        let cache_key = (decl_or_node_syntax, call_site_syntax);
+        // Within a single program a local bodied declaration has one implementation at every call site.
+        let local_body = self.workspace_programs.len() <= 1
+            && target_node.body().is_some()
+            && decl_or_node_syntax != call_site_syntax.unwrap_or(decl_or_node_syntax);
+        let cache_key = (
+            decl_or_node_syntax,
+            if local_body { None } else { call_site_syntax },
+        );
         if let Some(cached) = self.impl_cache.borrow().get(&cache_key) {
             return cached.clone();
         }

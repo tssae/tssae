@@ -52,7 +52,7 @@ void describe("tssae first-party implementation resolution", () => {
           for (const name of ["common", ...platforms]) {
             host.writeText(
               `impl/${name}.ts`,
-              `export function pick() { return "${name}"; }`,
+              `export function pick() { return "${name}" as const; }`,
             );
           }
           for (const platform of platforms) {
@@ -159,15 +159,85 @@ void describe("tssae first-party implementation resolution", () => {
                 functions.flatMap((f) => f.parameters),
                 { select: { initializer: true } },
               );
-              const results = await a.resolveImplementations(
-                parameters.map((p) => {
-                  assert.ok(p.initializer);
-                  return p.initializer;
-                }),
+              const initializers = parameters.map((p) => {
+                assert.ok(p.initializer);
+                return p.initializer;
+              });
+              const resolvedCalls = await a.resolveCalls(initializers, {
+                select: { calleeDeclaration: true, signature: true },
+              });
+              const callRefs = resolvedCalls.map((row) => {
+                assert.ok(row.call);
+                return row.call;
+              });
+              const direct = await a.resolveImplementations(initializers);
+              const results = await a.resolveImplementations(callRefs);
+              assert.deepEqual(
+                results.map((r) =>
+                  r.status === "resolved" ? r.implementation.file : r.status,
+                ),
+                direct.map((r) =>
+                  r.status === "resolved" ? r.implementation.file : r.status,
+                ),
               );
               const expected = order
                 .flatMap((p) => ["impl/common.ts", `impl/${p}.ts`])
                 .concat("impl/common.ts");
+              const declarationRows = await a.resolveDeclarations(callRefs, {
+                select: { location: true },
+              });
+              assert.deepEqual(
+                declarationRows.map((row) => row.location?.file),
+                [...expected, undefined],
+              );
+              assert.equal(
+                declarationRows[5]?.gaps[0]?.kind,
+                "ambiguous-project-resolution",
+              );
+              const projected = await a.projectCalls(callRefs, {
+                select: { calleeDeclaration: true, signature: true },
+              });
+              for (const group of [resolvedCalls, projected]) {
+                assert.deepEqual(
+                  group.slice(0, 5).map((row) => row.gaps),
+                  expected.map(() => []),
+                );
+                const declarations = group.slice(0, 5).map((row) => {
+                  assert.ok(row.calleeDeclaration);
+                  return row.calleeDeclaration;
+                });
+                const locations = await a.syntaxOf(declarations, {
+                  select: { location: true },
+                });
+                assert.deepEqual(
+                  locations.map((row) => row.location?.file),
+                  expected,
+                );
+                const signatures = group.slice(0, 5).map((row) => {
+                  assert.ok(row.signature);
+                  return row.signature;
+                });
+                const signatureRows = await a.projectSignatures(signatures, {
+                  select: { location: true, returnType: true },
+                });
+                assert.deepEqual(
+                  signatureRows.map((row) => row.location?.file),
+                  expected,
+                );
+                const types = signatureRows.map((row) => {
+                  assert.ok(row.returnType);
+                  return row.returnType.ref;
+                });
+                const actualTypes = await a.projectTypes(types, {
+                  select: { literalValue: true },
+                });
+                assert.deepEqual(
+                  actualTypes.map((row) => row.literalValue),
+                  expected.map((file) => file.slice(5, -3)),
+                );
+                assert.equal(group[5]?.calleeDeclaration, null);
+                assert.equal(group[5]?.signature, null);
+              }
               assert.equal(results.length, 6);
               for (const [i, file] of expected.entries()) {
                 const row = results[i]!;
@@ -234,9 +304,15 @@ void describe("tssae first-party implementation resolution", () => {
             );
             await buildTsProject(host.rootDir, `${p}/tsconfig.json`);
           }
+          for (const extension of ["d.ts", "d.ts.map"]) {
+            host.writeText(
+              `out-neutral/shared.${extension}`,
+              host.readText(`out-web/shared.${extension}`),
+            );
+          }
           host.writeText(
             "a/app.ts",
-            platforms
+            [...platforms, "neutral"]
               .map(
                 (p) =>
                   `import { read as ${p} } from "../out-${p}/shared.js"; export function read${p}(){return ${p}();}`,
@@ -334,6 +410,52 @@ void describe("tssae first-party implementation resolution", () => {
                   );
                 }
               }
+              const calls = await a.findSyntax({
+                files: ["a/app.ts"],
+                kinds: ["CallExpression"],
+              });
+              const entrypoints = await a.resolveImplementations(
+                calls.map((c) => c.ref),
+              );
+              const declarations = entrypoints.map((row) => {
+                assert.equal(row.status, "resolved");
+                return row.implementation.declaration;
+              });
+              const syntax = await a.syntaxOf(declarations);
+              for (const scopes of [
+                declarations,
+                syntax.map((row) => {
+                  assert.ok(row.syntax);
+                  return row.syntax;
+                }),
+              ]) {
+                const cleanups = await a.instanceCleanup({ scopes });
+                assert.deepEqual(
+                  cleanups
+                    .slice(0, 2)
+                    .map((c) =>
+                      c.disposedInstances.map((i) => i.location.file),
+                    ),
+                  [["impl/web.ts"], []],
+                );
+                assert.ok(
+                  cleanups[2]?.gaps.some(
+                    (g) => g.kind === "ambiguous-project-resolution",
+                  ),
+                );
+              }
+              const neutral = wrappers.find((f) =>
+                f.text.includes("readneutral()"),
+              );
+              assert.ok(neutral);
+              const [unknown] = await a.instanceCleanup({
+                scopes: [neutral.ref],
+              });
+              assert.ok(
+                unknown?.gaps.some(
+                  (g) => g.kind === "ambiguous-project-resolution",
+                ),
+              );
               if (order[0] === "node" && !redirectDisabled) {
                 host.writeText(
                   "node/tsconfig.json",

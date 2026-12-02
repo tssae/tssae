@@ -5,11 +5,13 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  copyDirectory,
   installPackedWorkspacePackages,
   linkNodeModulesPackage,
   withTempHost,
   type PreparedTempHost,
 } from "@tssae/test-hosts";
+import { parseLegacy } from "@tssae/test-hosts/hosts/domain-libraries/zod-string-methods/src/legacy.ts";
 import {
   parseMixed,
   parseStrings,
@@ -140,6 +142,7 @@ void describe("@tssae/zod", () => {
       normalized: "É",
       defaulted: "fallback",
       optionalDefault: "fallback",
+      nullishDefault: "fallback",
     });
     for (const name of Object.keys(valid)) {
       const omitted: Record<string, string> = { ...valid };
@@ -156,10 +159,13 @@ void describe("@tssae/zod", () => {
       "optionalNullable",
       "defaulted",
       "optionalDefault",
+      "nullishDefault",
     ] as const) {
       assert.equal(
         parseStrings({ ...valid, [name]: null }).success,
-        name === "optionalNullable" || name === "defaulted",
+        name === "optionalNullable" ||
+          name === "defaulted" ||
+          name === "nullishDefault",
       );
       assert.equal(
         parseStrings({ ...valid, [name]: " ok " }).data?.[name],
@@ -203,6 +209,7 @@ void describe("@tssae/zod", () => {
             assert.deepEqual(row.requiredFields, required);
             assert.deepEqual(row.optionalFields, [
               "defaulted",
+              "nullishDefault",
               "optional",
               "optionalDefault",
               "optionalNullable",
@@ -211,7 +218,12 @@ void describe("@tssae/zod", () => {
           for (const row of outputs) {
             assert.deepEqual(
               row.presentFields,
-              [...required, "defaulted", "optionalDefault"].sort(),
+              [
+                ...required,
+                "defaulted",
+                "nullishDefault",
+                "optionalDefault",
+              ].sort(),
             );
             assert.deepEqual(row.optionalFields, [
               "optional",
@@ -222,9 +234,15 @@ void describe("@tssae/zod", () => {
             assert.deepEqual(row.gaps, []);
             assert.deepEqual(row.defaultedFields, [
               "defaulted",
+              "nullishDefault",
               "optionalDefault",
             ]);
-            for (const name of ["nullable", "optionalNullable", "defaulted"])
+            for (const name of [
+              "nullable",
+              "optionalNullable",
+              "defaulted",
+              "nullishDefault",
+            ])
               assert.equal(row.fields[name]?.nullable, true);
             assert.equal(row.fields.chained?.nullable, false);
             assert.ok(
@@ -237,25 +255,45 @@ void describe("@tssae/zod", () => {
           await session.close();
         }
       },
-      { linkZod: true },
+      {
+        setup: (host) =>
+          copyDirectory(zodRoot, join(host.rootDir, "node_modules", "zod")),
+      },
     );
   });
 
   void it("keeps gaps at fields with custom or unproven string behavior", async () => {
+    const network = { address: "127.0.0.1", network: "10.0.0.0/8" };
+    assert.equal(parseLegacy({ address: network.address }).success, false);
+    assert.equal(parseLegacy({ network: network.network }).success, false);
+    assert.deepEqual(parseLegacy({ ...network, legacy: null }).data, {
+      ...network,
+      legacy: "null",
+    });
+    assert.deepEqual(parseLegacy(network).data, {
+      ...network,
+      legacy: "undefined",
+    });
     const values = {
       known: " x ",
       transformed: "x",
+      wrapped: "x",
+      fallback: "x",
       overwritten: "x",
       coerced: null,
+      label: null,
       narrowed: "x",
     };
     assert.deepEqual(parseMixed(values).data, {
       known: "x",
       custom: "custom",
       transformed: null,
+      wrapped: null,
+      fallback: null,
       overwritten: "x",
       dynamic: "fallback",
       coerced: "null",
+      label: "null",
       narrowed: "x",
     });
     assert.equal(parseMixed({ ...values, narrowed: null }).success, false);
@@ -268,10 +306,24 @@ void describe("@tssae/zod", () => {
         });
         try {
           const ctx = session.project();
-          const inputs = (await extractZodInputFields(ctx)).filter(
+          const inputRows = await extractZodInputFields(ctx);
+          const outputRows = await extractZodOutputFields(ctx);
+          for (const rows of [inputRows, outputRows]) {
+            const legacyRows = rows.filter(
+              (row) => row.schemaName === "legacySchema",
+            );
+            assert.equal(legacyRows.length, 2);
+            for (const row of legacyRows) {
+              assert.equal(row.fields.address?.requirement, "required");
+              assert.equal(row.fields.network?.requirement, "required");
+              assert.equal(row.fields.legacy, undefined);
+              assert.equal(row.gaps[0]?.at?.file, "src/legacy.ts");
+            }
+          }
+          const inputs = inputRows.filter(
             (row) => row.schemaName === "mixedSchema",
           );
-          const outputs = (await extractZodOutputFields(ctx)).filter(
+          const outputs = outputRows.filter(
             (row) => row.schemaName === "mixedSchema",
           );
           assert.equal(inputs.length, 2);
@@ -296,11 +348,21 @@ void describe("@tssae/zod", () => {
                     "coerced",
                     "custom",
                     "dynamic",
+                    "fallback",
+                    "label",
                     "narrowed",
                     "overwritten",
                     "transformed",
+                    "wrapped",
                   ]
-                : ["coerced", "custom", "dynamic", "narrowed", "overwritten"],
+                : [
+                    "coerced",
+                    "custom",
+                    "dynamic",
+                    "label",
+                    "narrowed",
+                    "overwritten",
+                  ],
             );
           }
         } finally {

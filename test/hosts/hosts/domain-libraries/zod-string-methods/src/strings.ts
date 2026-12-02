@@ -12,6 +12,7 @@ export const stringSchema = z.object({
   optionalNullable: z.string().trim().optional().nullable(),
   defaulted: z.string().trim().nullable().default("fallback"),
   optionalDefault: z.string().trim().default("fallback").optional(),
+  nullishDefault: z.string().trim().default("fallback").nullish(),
 });
 
 export function parseStrings(input: unknown) {
@@ -25,6 +26,9 @@ function dynamicField() {
   return z.string().default("fallback");
 }
 
+interface LabelValidator extends z.coerce.ZodCoercedString {}
+const label: LabelValidator = z.coerce.string();
+
 export const mixedSchema = z.object({
   known: z.string().trim(),
   custom: custom.optional().trim(),
@@ -32,12 +36,23 @@ export const mixedSchema = z.object({
     .string()
     .trim()
     .transform(() => null),
+  wrapped: z
+    .string()
+    .trim()
+    .transform(() => null)
+    .optional(),
+  fallback: z
+    .string()
+    .trim()
+    .transform((): string | null => null)
+    .default("fallback"),
   overwritten: z
     .string()
     .trim()
     .overwrite((text) => text),
   dynamic: dynamicField(),
   coerced: z.coerce.string().trim(),
+  label: label.trim(),
   narrowed: z
     .string()
     .trim()

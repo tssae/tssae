@@ -43,9 +43,9 @@ pub struct CleanupTargetSpec {
 }
 
 /// Scope target passed into [`evaluate_instance_cleanup_on_ir`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct CleanupScopeSpec {
-    pub syntax: SyntaxId,
+    pub syntax: Result<SyntaxId, GapItem>,
 }
 
 /// Recorded disposal, registration, replacement, or detachment site for an instance.
@@ -329,7 +329,7 @@ pub fn evaluate_instance_cleanup_on_ir<S: BuildHasher>(
         allowed_files.map(|set| set.iter().copied().collect());
     let extra_field_files: FxHashSet<FileId> = scopes
         .iter()
-        .map(|s| s.syntax.file_id())
+        .filter_map(|s| s.syntax.as_ref().ok().map(|s| s.file_id()))
         .chain(
             targets
                 .iter()
@@ -368,7 +368,7 @@ pub fn evaluate_instance_cleanup_on_ir<S: BuildHasher>(
     };
 
     let mut results = Vec::with_capacity(scopes.len());
-    for &scope in scopes {
+    for scope in scopes {
         if engine.conflict.is_some() {
             break;
         }
@@ -542,8 +542,11 @@ impl CleanupAnalyzer<'_> {
         }
     }
 
-    fn analyze_scope(&mut self, scope: CleanupScopeSpec) -> InstanceCleanupScopeOutcome {
-        let (entry_fns, scope_evidence, scope_gaps) = self.resolve_scope_functions(scope.syntax);
+    fn analyze_scope(&mut self, scope: &CleanupScopeSpec) -> InstanceCleanupScopeOutcome {
+        let (entry_fns, scope_evidence, scope_gaps) = match &scope.syntax {
+            Ok(syntax) => self.resolve_scope_functions(*syntax),
+            Err(gap) => (Vec::new(), Vec::new(), vec![gap.clone()]),
+        };
         if self.conflict.is_some() {
             return InstanceCleanupScopeOutcome {
                 resolved_functions: Vec::new(),
@@ -3951,9 +3954,11 @@ mod tests {
             evaluate_instance_cleanup_on_ir::<std::collections::hash_map::RandomState>(
                 &[
                     CleanupScopeSpec {
-                        syntax: fn_unguarded,
+                        syntax: Ok(fn_unguarded),
                     },
-                    CleanupScopeSpec { syntax: fn_finally },
+                    CleanupScopeSpec {
+                        syntax: Ok(fn_finally),
+                    },
                 ],
                 &[target],
                 &[FileId(0)],

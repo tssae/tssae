@@ -6,11 +6,11 @@ pub use tssae_common::SourceLocation;
 use tssae_common::{GapItem, UnknownReason};
 use tssae_tsrs_boundary::module_dependencies::ModuleDependencyKind;
 use tssae_tsrs_boundary::{
-    BoundaryCallProjection, BoundaryChecker, BoundaryDeclarationTarget, BoundaryNode,
-    BoundaryProgram, BoundarySemanticFacade, BoundaryTypeSummary, DocumentationBlock,
-    FacadeCallSelect, FacadeDeclarationSelect, FacadeParameterIndexSelection,
-    FacadeSignatureSelect, FacadeTypeSelect, FindSyntaxFilter, SourceRangeSpec,
-    SyntaxLookupOptions, SyntaxView,
+    BoundaryCallProjection, BoundaryChecker, BoundaryDeclarationResolution,
+    BoundaryDeclarationTarget, BoundaryNode, BoundaryProgram, BoundarySemanticFacade,
+    BoundaryTypeSummary, DocumentationBlock, FacadeCallSelect, FacadeDeclarationSelect,
+    FacadeParameterIndexSelection, FacadeSignatureSelect, FacadeTypeSelect, FindSyntaxFilter,
+    NotACallError, SourceRangeSpec, SyntaxLookupOptions, SyntaxView,
 };
 
 use crate::ir_calls::{CallTargetsRow, DeclarationCallersRow, run_callees_of, run_callers_of};
@@ -1417,6 +1417,88 @@ fn run_type_at_location(
     Ok(items)
 }
 
+fn with_source_checker<T>(
+    snapshot: &SnapshotState,
+    program: BoundaryProgram,
+    checker: &mut BoundaryChecker<'_>,
+    origin: Option<&String>,
+    query: impl FnOnce(BoundaryProgram, &mut BoundaryChecker<'_>) -> T,
+) -> Result<T, RpcErr> {
+    let Some(origin) = origin.filter(|id| id.as_str() != program.config_name()) else {
+        return Ok(query(program, checker));
+    };
+    let project_id = tssae_tsrs_boundary::relative_to_cwd(&snapshot.cwd, origin);
+    let id = snapshot.project_ids.get(&project_id).ok_or_else(|| {
+        RpcErr::new(
+            "STALE_REFERENCE",
+            format!("Source project {project_id} is unavailable."),
+        )
+    })?;
+    let owner = snapshot
+        .snapshot_data
+        .get_program(id)
+        .map_err(|err| RpcErr::new("PROJECT_LOAD_ERROR", err))?;
+    Ok(owner.with_type_checker(|c| query(owner, c)))
+}
+
+/// A handle belongs to the SDK caller, while its checker belongs to the mapped source.
+/// Compare physical declaration spans only when several source projects remain possible.
+fn project_in_source<T>(
+    snapshot: &SnapshotState,
+    program: BoundaryProgram,
+    checker: &mut BoundaryChecker<'_>,
+    origins: &[String],
+    at: Option<BoundaryNode>,
+    mut query: impl FnMut(
+        BoundaryProgram,
+        &mut BoundaryChecker<'_>,
+    ) -> Result<(T, Option<BoundaryNode>), RpcErr>,
+) -> Result<(T, Option<GapItem>), RpcErr> {
+    if origins.is_empty() {
+        return Ok((query(program, checker)?.0, None));
+    }
+    let mut first = None;
+    let mut positions = Vec::new();
+    for origin in origins {
+        let (result, declaration) =
+            with_source_checker(snapshot, program, checker, Some(origin), &mut query)??;
+        if origins.len() > 1 {
+            positions.push(declaration.and_then(|n| n.relative_location(&snapshot.cwd)));
+        }
+        first.get_or_insert(result);
+    }
+    let gap = (!positions.windows(2).all(|w| w[0] == w[1])).then(|| {
+        let details = origins
+            .iter()
+            .zip(positions)
+            .map(|(p, loc)| {
+                let target = loc.map_or_else(
+                    || "unresolved".to_owned(),
+                    |l| format!("{}:{}:{}", l.file, l.line, l.column),
+                );
+                format!(
+                    "{} resolves to {target}",
+                    tssae_tsrs_boundary::relative_to_cwd(&snapshot.cwd, p)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        GapItem::new(
+            "ambiguous-project-resolution",
+            format!("Projects disagree on the declaration: {details}."),
+            at.and_then(|n| n.relative_location(&snapshot.cwd)),
+        )
+    });
+    Ok((first.expect("non-empty source projects"), gap))
+}
+
+fn unavailable_projection_node() -> RpcErr {
+    RpcErr::new(
+        "STALE_REFERENCE",
+        "Source node is unavailable in its originating project.".to_owned(),
+    )
+}
+
 fn run_resolve_declarations(
     snapshot: &mut SnapshotState,
     project_id: &str,
@@ -1453,7 +1535,11 @@ fn run_resolve_declarations(
                 ));
             }
         };
-        resolved_inputs.push((handle_id.clone(), target_payload));
+        resolved_inputs.push((
+            handle_id.clone(),
+            target_payload,
+            entry.source_projects.clone(),
+        ));
     }
 
     let facade_select = FacadeDeclarationSelect {
@@ -1468,69 +1554,106 @@ fn run_resolve_declarations(
     };
 
     let cwd = snapshot.cwd.clone();
-    let mut facade = BoundarySemanticFacade::new(&cwd, program, checker);
-    let resolutions: Vec<_> = resolved_inputs
-        .into_iter()
-        .map(|(target_id, target_input)| {
-            (
-                target_id,
-                facade.resolve_declaration(target_input, &facade_select),
-            )
-        })
-        .collect();
+    let mut items = Vec::with_capacity(resolved_inputs.len());
+    for (target_id, target_input, origins) in resolved_inputs {
+        let at = match target_input {
+            BoundaryDeclarationTarget::Node(n) | BoundaryDeclarationTarget::Declaration(n, _) => {
+                Some(n)
+            }
+            BoundaryDeclarationTarget::Signature(_, n) => n,
+        };
+        let (resolved, gap) = project_in_source(
+            snapshot,
+            program,
+            checker,
+            &origins,
+            at,
+            |owner, checker| {
+                let local = if origins.is_empty() {
+                    target_input
+                } else {
+                    target_input
+                        .in_program(owner)
+                        .ok_or_else(unavailable_projection_node)?
+                };
+                let r = BoundarySemanticFacade::new(&cwd, owner, checker)
+                    .resolve_declaration(local, &facade_select);
+                let decl = r.primary_decl;
+                Ok((r, decl))
+            },
+        )?;
+        items.push(allocate_declaration_row(
+            snapshot, project_id, target_id, &origins, select, resolved, gap,
+        ));
+    }
+    Ok(items)
+}
 
-    let mut items = Vec::with_capacity(resolutions.len());
-    for (target_id, resolved) in resolutions {
-        let mut gaps = Vec::new();
-        let declaration = if let Some(decl_node) = resolved.primary_decl {
-            Some(snapshot.alloc_declaration(project_id, decl_node, resolved.symbol))
-        } else {
+fn allocate_declaration_row(
+    snapshot: &mut SnapshotState,
+    project_id: &str,
+    target_id: String,
+    origins: &[String],
+    select: &DeclarationSelect,
+    mut resolved: BoundaryDeclarationResolution,
+    gap: Option<GapItem>,
+) -> DeclarationRow {
+    let mut gaps = Vec::new();
+    if let Some(gap) = gap {
+        gaps.push(gap);
+        resolved = BoundaryDeclarationResolution {
+            is_external: select.is_external.then_some(false),
+            ..Default::default()
+        };
+    }
+    let declaration = if let Some(decl_node) = resolved.primary_decl {
+        Some(snapshot.alloc_source_declaration(project_id, decl_node, resolved.symbol, origins))
+    } else {
+        if gaps.is_empty() {
             gaps.push(GapItem::from_reason(
                 UnknownReason::UnresolvedDeclaration,
                 "Could not resolve target to a declaration.".to_string(),
                 resolved.target_loc,
             ));
-            None
-        };
+        }
+        None
+    };
 
-        let syntax = ProjectedField::from_selected(select.syntax, || {
-            resolved
-                .primary_decl
-                .map(|decl| snapshot.alloc_syntax(project_id, decl))
-        });
+    let syntax = ProjectedField::from_selected(select.syntax, || {
+        resolved
+            .primary_decl
+            .map(|decl| snapshot.alloc_source_syntax(project_id, decl, origins))
+    });
 
-        let declarations = select.declarations.then(|| {
-            resolved
-                .all_decls
-                .iter()
-                .map(|&decl| snapshot.alloc_declaration(project_id, decl, resolved.symbol))
-                .collect()
-        });
+    let declarations = select.declarations.then(|| {
+        resolved
+            .all_decls
+            .iter()
+            .map(|&decl| {
+                snapshot.alloc_source_declaration(project_id, decl, resolved.symbol, origins)
+            })
+            .collect()
+    });
 
-        items.push(DeclarationRow {
-            documentation: select.documentation.then(|| {
-                resolved
-                    .primary_decl
-                    .map_or_else(Vec::new, |node| node.declaration_documentation(&cwd))
-            }),
-            target: target_id,
-            declaration,
-            gaps,
-            name: ProjectedField::from_option(select.name, resolved.name),
-            container_name: ProjectedField::from_option(
-                select.container_name,
-                resolved.container_name,
-            ),
-            kind: ProjectedField::from_option(select.kind, resolved.kind),
-            location: ProjectedField::from_option(select.location, resolved.location),
-            syntax,
-            is_external: resolved.is_external,
-            package_name: ProjectedField::from_option(select.package_name, resolved.package_name),
-            export_name: ProjectedField::from_option(select.export_name, resolved.export_name),
-            declarations,
-        });
+    DeclarationRow {
+        documentation: select.documentation.then(|| {
+            resolved.primary_decl.map_or_else(Vec::new, |node| {
+                node.declaration_documentation(&snapshot.cwd)
+            })
+        }),
+        target: target_id,
+        declaration,
+        gaps,
+        name: ProjectedField::from_option(select.name, resolved.name),
+        container_name: ProjectedField::from_option(select.container_name, resolved.container_name),
+        kind: ProjectedField::from_option(select.kind, resolved.kind),
+        location: ProjectedField::from_option(select.location, resolved.location),
+        syntax,
+        is_external: resolved.is_external,
+        package_name: ProjectedField::from_option(select.package_name, resolved.package_name),
+        export_name: ProjectedField::from_option(select.export_name, resolved.export_name),
+        declarations,
     }
-    Ok(items)
 }
 
 impl CallSelect {
@@ -1568,35 +1691,41 @@ fn allocate_call_fields(
     node: BoundaryNode,
     select: &CallSelect,
     fields: BoundaryCallProjection,
+    origins: &[String],
 ) -> AllocatedCallFields {
     let syntax = select
         .syntax
-        .then(|| snapshot.alloc_syntax(project_id, node));
+        .then(|| snapshot.alloc_source_syntax(project_id, node, origins));
 
     let callee = ProjectedField::from_option(
         select.callee,
         fields
             .callee
-            .map(|expr| snapshot.alloc_syntax(project_id, expr)),
+            .map(|expr| snapshot.alloc_source_syntax(project_id, expr, origins)),
     );
 
     let callee_declaration = ProjectedField::from_option(
         select.callee_declaration,
         fields
             .callee_declaration
-            .map(|(decl, sym)| snapshot.alloc_declaration(project_id, decl, sym)),
+            .map(|(decl, sym)| snapshot.alloc_source_declaration(project_id, decl, sym, origins)),
     );
 
     let signature = ProjectedField::from_option(
         select.signature,
-        fields
-            .signature
-            .map(|sig| snapshot.alloc_signature(project_id, sig, Some(node))),
+        fields.signature.map(|sig| {
+            snapshot.alloc_signature(
+                project_id,
+                sig,
+                Some(node),
+                origins.first().map_or(&[], std::slice::from_ref),
+            )
+        }),
     );
 
     let arguments = fields.arguments.map(|args| {
         args.into_iter()
-            .map(|arg| snapshot.alloc_syntax(project_id, arg))
+            .map(|arg| snapshot.alloc_source_syntax(project_id, arg, origins))
             .collect()
     });
 
@@ -1625,6 +1754,62 @@ fn allocate_call_fields(
     }
 }
 
+fn resolve_source_call(
+    snapshot: &SnapshotState,
+    program: BoundaryProgram,
+    checker: &mut BoundaryChecker<'_>,
+    node: BoundaryNode,
+    origins: &[String],
+    select: &FacadeCallSelect,
+    known_call: bool,
+) -> Result<(BoundaryNode, Result<BoundaryCallProjection, NotACallError>), RpcErr> {
+    let mut compared = select.clone();
+    let compare_target = origins.len() > 1
+        && (select.callee_declaration
+            || select.signature
+            || select.return_type
+            || select.instantiated_parameter_types.is_some());
+    compared.callee_declaration |= compare_target;
+    let ((node, mut call), conflict) = project_in_source(
+        snapshot,
+        program,
+        checker,
+        origins,
+        Some(node),
+        |owner, checker| {
+            let local = if origins.is_empty() {
+                node
+            } else {
+                node.in_program(owner)
+                    .ok_or_else(unavailable_projection_node)?
+            };
+            let mut facade = BoundarySemanticFacade::new(&snapshot.cwd, owner, checker);
+            let outcome = if known_call {
+                Ok(facade.project_call(local, &compared))
+            } else {
+                facade.resolve_call(local, &compared)
+            };
+            let decl = outcome
+                .as_ref()
+                .ok()
+                .and_then(|f| f.callee_declaration)
+                .map(|(d, _)| d);
+            Ok(((local, outcome), decl))
+        },
+    )?;
+    if let (Ok(fields), Some(conflict)) = (&mut call, conflict) {
+        fields.gaps = vec![conflict];
+        fields.callee_declaration = None;
+        fields.signature = None;
+        fields.return_type = None;
+        fields.instantiated_parameter_types = select
+            .instantiated_parameter_types
+            .as_ref()
+            .map(|_| Vec::new());
+    }
+    Ok((node, call))
+}
+
 fn run_resolve_calls(
     snapshot: &mut SnapshotState,
     project_id: &str,
@@ -1633,22 +1818,20 @@ fn run_resolve_calls(
     targets: &[String],
     select: &CallSelect,
 ) -> Result<Vec<CallResolutionRow>, RpcErr> {
-    let mut nodes = Vec::with_capacity(targets.len());
-    for handle_id in targets {
-        let node = snapshot.get_syntax_node(project_id, handle_id)?;
-        nodes.push((handle_id.clone(), node));
-    }
-
     let facade_select = select.to_facade();
-    let cwd = snapshot.cwd.clone();
-    let mut facade = BoundarySemanticFacade::new(&cwd, program, checker);
-    let resolved: Vec<_> = nodes
-        .into_iter()
-        .map(|(target_id, node)| (target_id, node, facade.resolve_call(node, &facade_select)))
-        .collect();
-
-    let mut items = Vec::with_capacity(resolved.len());
-    for (target_id, node, outcome) in resolved {
+    let mut items = Vec::with_capacity(targets.len());
+    for target_id in targets.iter().cloned() {
+        let node = snapshot.get_syntax_node(project_id, &target_id)?;
+        let origins = snapshot.handles[&target_id].source_projects.clone();
+        let (node, outcome) = resolve_source_call(
+            snapshot,
+            program,
+            checker,
+            node,
+            &origins,
+            &facade_select,
+            false,
+        )?;
         match outcome {
             Err(not_a_call) => {
                 let gaps = vec![GapItem::from_reason(
@@ -1661,7 +1844,7 @@ fn run_resolve_calls(
                 )];
                 let syntax = select
                     .syntax
-                    .then(|| snapshot.alloc_syntax(project_id, node));
+                    .then(|| snapshot.alloc_source_syntax(project_id, node, &origins));
                 let location = if select.location {
                     not_a_call.location
                 } else {
@@ -1688,8 +1871,9 @@ fn run_resolve_calls(
                 });
             }
             Ok(fields) => {
-                let call_ref = snapshot.alloc_call(project_id, node);
-                let allocated = allocate_call_fields(snapshot, project_id, node, select, fields);
+                let call_ref = snapshot.alloc_source_call(project_id, node, &origins);
+                let allocated =
+                    allocate_call_fields(snapshot, project_id, node, select, fields, &origins);
                 items.push(CallResolutionRow {
                     target: target_id,
                     call: Some(call_ref),
@@ -1718,23 +1902,22 @@ fn run_project_calls(
     targets: &[String],
     select: &CallSelect,
 ) -> Result<Vec<CallProjectionRow>, RpcErr> {
-    let mut call_nodes = Vec::with_capacity(targets.len());
-    for handle_id in targets {
-        let node = snapshot.get_call_node(project_id, handle_id)?;
-        call_nodes.push((handle_id.clone(), node));
-    }
-
     let facade_select = select.to_facade();
-    let cwd = snapshot.cwd.clone();
-    let mut facade = BoundarySemanticFacade::new(&cwd, program, checker);
-    let projected: Vec<_> = call_nodes
-        .into_iter()
-        .map(|(call_id, node)| (call_id, node, facade.project_call(node, &facade_select)))
-        .collect();
-
-    let mut items = Vec::with_capacity(projected.len());
-    for (call_id, node, fields) in projected {
-        let allocated = allocate_call_fields(snapshot, project_id, node, select, fields);
+    let mut items = Vec::with_capacity(targets.len());
+    for call_id in targets.iter().cloned() {
+        let node = snapshot.get_call_node(project_id, &call_id)?;
+        let origins = snapshot.handles[&call_id].source_projects.clone();
+        let (node, call) = resolve_source_call(
+            snapshot,
+            program,
+            checker,
+            node,
+            &origins,
+            &facade_select,
+            true,
+        )?;
+        let fields = call.map_err(|_| unavailable_projection_node())?;
+        let allocated = allocate_call_fields(snapshot, project_id, node, select, fields, &origins);
         items.push(CallProjectionRow {
             call: call_id,
             gaps: allocated.gaps,
@@ -1760,12 +1943,6 @@ fn run_project_signatures(
     targets: &[String],
     select: &SignatureSelect,
 ) -> Result<Vec<SignatureProjectionRow>, RpcErr> {
-    let mut sig_entries = Vec::with_capacity(targets.len());
-    for handle_id in targets {
-        let (sig, call_node) = snapshot.get_signature(project_id, handle_id)?;
-        sig_entries.push((handle_id.clone(), sig, call_node));
-    }
-
     let facade_select = FacadeSignatureSelect {
         signature_text: select.signature_text,
         declaration: select.declaration,
@@ -1783,39 +1960,48 @@ fn run_project_signatures(
     };
 
     let cwd = snapshot.cwd.clone();
-    let mut facade = BoundarySemanticFacade::new(&cwd, program, checker);
-    let projected: Vec<_> = sig_entries
-        .into_iter()
-        .map(|(sig_id, sig, call_node)| {
-            (
-                sig_id,
-                facade.project_signature(sig, call_node, &facade_select),
-            )
-        })
-        .collect();
-
-    let mut items = Vec::with_capacity(projected.len());
-    for (sig_id, fields) in projected {
+    let mut items = Vec::with_capacity(targets.len());
+    for sig_id in targets.iter().cloned() {
+        let (sig, call_node) = snapshot.get_signature(project_id, &sig_id)?;
+        let origins = snapshot.handles[&sig_id].source_projects.clone();
+        let fields = with_source_checker(
+            snapshot,
+            program,
+            checker,
+            origins.first(),
+            |owner, checker| {
+                BoundarySemanticFacade::new(&cwd, owner, checker).project_signature(
+                    sig,
+                    call_node,
+                    &facade_select,
+                )
+            },
+        )?;
         let declaration = ProjectedField::from_option(
             select.declaration,
-            fields
-                .declaration
-                .map(|(decl, sym)| snapshot.alloc_declaration(project_id, decl, sym)),
+            fields.declaration.map(|(decl, sym)| {
+                snapshot.alloc_source_declaration(project_id, decl, sym, &origins)
+            }),
         );
         let location = ProjectedField::from_option(select.location, fields.location);
         let syntax = ProjectedField::from_selected(select.syntax, || {
             fields
                 .syntax_node
-                .map(|decl| snapshot.alloc_syntax(project_id, decl))
+                .map(|decl| snapshot.alloc_source_syntax(project_id, decl, &origins))
         });
         let parameters = fields.parameters.map(|params| {
             params
                 .into_iter()
                 .map(|param| SignatureParameterPayload {
                     name: param.name,
-                    declaration: param
-                        .declaration_node
-                        .map(|d| snapshot.alloc_declaration(project_id, d, Some(param.symbol))),
+                    declaration: param.declaration_node.map(|d| {
+                        snapshot.alloc_source_declaration(
+                            project_id,
+                            d,
+                            Some(param.symbol),
+                            &origins,
+                        )
+                    }),
                     optional: param.optional,
                     rest: param.rest,
                 })

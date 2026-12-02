@@ -1,5 +1,12 @@
 # tssae
 
+## 0.2.3
+
+### Patch Changes
+
+- Recognize visible external module declarations when resolving implementations from calls and declarations, including Node builtins with loaded type declarations.
+- Resolve imports in first-party implementations using the owning project's compiler options. For shared sources, report ambiguity when the source project is unknown and projects resolve the import to different targets.
+
 ## 0.2.2
 
 ### Patch Changes

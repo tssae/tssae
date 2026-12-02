@@ -50,10 +50,11 @@ pub fn to_resolved_impl_payload(
     project_id: &str,
     target: BoundaryImplementationTarget,
 ) -> ResolvedImplTargetPayload {
-    let declaration = snapshot.alloc_declaration(
+    let declaration = snapshot.alloc_source_declaration(
         project_id,
         target.declaration_node,
         target.declaration_symbol,
+        &target.source_projects,
     );
     ResolvedImplTargetPayload {
         file: target.file,
@@ -92,7 +93,7 @@ pub fn run_resolve_implementations(
                 ));
             }
         };
-        inputs.push((handle_id.clone(), input));
+        inputs.push((handle_id.clone(), input, entry.source_projects.clone()));
     }
 
     let cwd = snapshot.cwd.clone();
@@ -100,9 +101,10 @@ pub fn run_resolve_implementations(
     let sourcemap_cache = snapshot.sourcemap_cache.clone();
 
     let mut outcomes = Vec::with_capacity(inputs.len());
-    for (target_id, input) in inputs {
+    for (target_id, input, origins) in inputs {
         let outcome = BoundarySemanticFacade::new(&cwd, program, checker).resolve_implementation(
             input,
+            &origins,
             &workspace_programs,
             &sourcemap_cache,
         );

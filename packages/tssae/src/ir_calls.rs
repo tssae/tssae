@@ -24,7 +24,7 @@ use tssae_common::{
 use tssae_tsrs_boundary::{
     BoundaryChecker, BoundaryNode, BoundaryProgram, BoundaryProjectFileCatalog,
     BoundarySemanticBridge, BoundarySymbol, FirstPartyResolutionSource,
-    build_boundary_project_file_catalog, normalize_path,
+    build_boundary_project_file_catalog,
 };
 
 use crate::ir_impls::ResolvedImplTargetPayload;
@@ -294,19 +294,12 @@ impl<'a> SnapshotIrEnv<'a> {
             return Some(existing);
         }
         let &sf = self.catalog.sf_by_file_id.get(&file)?;
-        let (fid, file_index) = self.semantic.ensure_source_file_index(sf)?;
-        let rel_file = self
-            .catalog
-            .rel_paths_by_file_id
-            .get(&fid)
-            .cloned()
-            .unwrap_or_else(|| file_index.rel_file.clone());
-        let sf_addr = sf.addr();
-        Some(self.ir_cache.get_or_insert_file(fid, || {
+        let file_index = self.semantic.index_for_project_file(file, sf)?;
+        Some(self.ir_cache.get_or_insert_file(file, || {
             tssae_analysis::ir::FileIrEntry::new(
-                fid,
-                rel_file,
-                sf_addr,
+                file,
+                file_index.rel_file.clone(),
+                sf.addr(),
                 file_index.scope_catalog.clone(),
             )
         }))
@@ -846,16 +839,8 @@ pub fn run_callers_of(
 
     let workspace_programs = snapshot.workspace_programs();
     let summary_index = Arc::clone(&snapshot.summary_index);
-    let file_ids = Arc::clone(&snapshot.file_ids);
-    let allowed_files: Option<FxHashSet<FileId>> = lookup_files.map(|files| {
-        let mut set = FxHashSet::default();
-        if let Ok(mut reg) = file_ids.write() {
-            for f in files {
-                set.insert(reg.intern(&normalize_path(f)));
-            }
-        }
-        set
-    });
+    let allowed_files =
+        lookup_files.map(|files| snapshot.lookup_file_ids(files, &workspace_programs));
 
     let materialized_rows = collect_materialized_callers(
         snapshot,

@@ -34,6 +34,336 @@ async function buildTsProject(
 }
 
 void describe("tssae first-party implementation resolution", () => {
+  void it("resolves shared implementation imports by their declaration's originating project", async () => {
+    const platforms = ["web", "node"];
+    const shared = "shared/entry.ts";
+    const compilerOptions = { module: "NodeNext", strict: true };
+    await withTempHost(
+      {
+        files: {
+          "package.json": '{"type":"module","private":true}',
+          [shared]: [
+            'import { pick as common } from "@common";',
+            'import { pick as runtime } from "@runtime";',
+            "export function entry(x = common(), y = runtime()) { return x + y; }",
+          ].join("\n"),
+        },
+        setup: async (host) => {
+          for (const name of ["common", ...platforms]) {
+            host.writeText(
+              `impl/${name}.ts`,
+              `export function pick() { return "${name}"; }`,
+            );
+          }
+          for (const platform of platforms) {
+            const targets = [`../impl/${platform}.ts`, "../impl/common.ts"];
+            const config = `${platform}/tsconfig.json`;
+            host.writeText(
+              config,
+              JSON.stringify({
+                compilerOptions: {
+                  ...compilerOptions,
+                  composite: true,
+                  declarationMap: true,
+                  rootDir: "..",
+                  outDir: `../out-${platform}`,
+                  paths: { "@runtime": [targets[0]], "@common": [targets[1]] },
+                },
+                files: [`../${shared}`, ...targets],
+              }),
+            );
+            await buildTsProject(host.rootDir, config);
+          }
+          for (const ext of ["d.ts", "d.ts.map"]) {
+            host.writeText(
+              `neutral/shared/entry.${ext}`,
+              host.readText(`out-web/shared/entry.${ext}`),
+            );
+          }
+        },
+      },
+      async (host) => {
+        for (const disableSourceOfProjectReferenceRedirect of [true, false]) {
+          for (const order of [platforms, platforms.toReversed()]) {
+            const sources = [...order.map((p) => `out-${p}`), "neutral"];
+            host.writeText(
+              "a/tsconfig.json",
+              JSON.stringify({
+                compilerOptions: {
+                  ...compilerOptions,
+                  disableSourceOfProjectReferenceRedirect,
+                },
+                files: ["app.ts"],
+                references: order.map((p) => ({ path: `../${p}` })),
+              }),
+            );
+            host.writeText(
+              "a/app.ts",
+              sources
+                .map(
+                  (src, i) =>
+                    `import { entry as fn${i} } from "../${src}/shared/entry.js"; fn${i}();`,
+                )
+                .join("\n"),
+            );
+            const session = await openProject({
+              cwd: host.rootDir,
+              projects: [
+                ...order.map((p) => `${p}/tsconfig.json`),
+                "a/tsconfig.json",
+              ],
+            });
+            try {
+              for (const p of order) {
+                const ctx = session.project(`${p}/tsconfig.json`);
+                const calls = await ctx.findSyntax({
+                  files: [shared],
+                  kinds: ["CallExpression"],
+                });
+                const rows = await ctx.resolveImplementations(
+                  calls.map((c) => c.ref),
+                );
+                assert.deepEqual(
+                  rows.map(
+                    (r) => r.status === "resolved" && r.implementation.file,
+                  ),
+                  ["impl/common.ts", `impl/${p}.ts`],
+                );
+              }
+              const a = session.project("a/tsconfig.json");
+              const calls = await a.findSyntax({
+                files: ["a/app.ts"],
+                kinds: ["CallExpression"],
+              });
+              const entries = await a.resolveImplementations(
+                calls.map((c) => c.ref),
+              );
+              const declarations = entries.map((r, i) => {
+                assert.equal(r.status, "resolved");
+                assert.equal(r.implementation.file, shared);
+                if (
+                  disableSourceOfProjectReferenceRedirect ||
+                  sources[i] === "neutral"
+                ) {
+                  assert.equal(
+                    r.implementation.declarationFile,
+                    `${sources[i]}/shared/entry.d.ts`,
+                  );
+                }
+                return r.implementation.declaration;
+              });
+              const functions = await a.syntaxOf(declarations, {
+                select: { parameters: true },
+              });
+              const parameters = await a.syntaxOf(
+                functions.flatMap((f) => f.parameters),
+                { select: { initializer: true } },
+              );
+              const results = await a.resolveImplementations(
+                parameters.map((p) => {
+                  assert.ok(p.initializer);
+                  return p.initializer;
+                }),
+              );
+              const expected = order
+                .flatMap((p) => ["impl/common.ts", `impl/${p}.ts`])
+                .concat("impl/common.ts");
+              assert.equal(results.length, 6);
+              for (const [i, file] of expected.entries()) {
+                const row = results[i]!;
+                assert.equal(row.status, "resolved", JSON.stringify(row));
+                assert.equal(row.implementation.file, file);
+                assert.ok(row.evidence.some((e) => e.at?.file === file));
+                const [syntax] = await a.syntaxOf(
+                  [row.implementation.declaration],
+                  { select: { location: true } },
+                );
+                assert.equal(syntax?.location?.file, file);
+              }
+              const divergent = results[5]!;
+              assert.equal(divergent.status, "inconclusive");
+              assert.equal(divergent.gaps.length, 1);
+              const gap = divergent.gaps[0]!;
+              assert.notEqual(gap.kind, "missing-package");
+              assert.equal(gap.at?.file, shared);
+              assert.equal(gap.at?.line, 3);
+              assert.match(gap.message, /@runtime/);
+              for (const p of platforms) {
+                assert.ok(gap.message.includes(`${p}/tsconfig.json`));
+                assert.ok(gap.message.includes(`impl/${p}.ts`));
+              }
+            } finally {
+              await session.close();
+            }
+          }
+        }
+      },
+    );
+  });
+
+  void it("keeps shared getter cleanup specific to its compiler project in either query order", async () => {
+    const platforms = ["web", "node"];
+    await withTempHost(
+      {
+        files: {
+          "package.json": '{"type":"module","private":true}',
+          "shared.ts":
+            'import { Resource } from "@platform"; export function read() { const r = new Resource(); return r.value; }',
+          "impl/web.ts": [
+            "class Ticket { dispose() {} }",
+            "export class Resource { get value() { const t = new Ticket(); t.dispose(); return 1; } }",
+          ].join("\n"),
+          "impl/node.ts": "export class Resource { value = 0; }",
+        },
+        setup: async (host) => {
+          for (const p of platforms) {
+            host.writeText(
+              `${p}/tsconfig.json`,
+              JSON.stringify({
+                compilerOptions: {
+                  module: "NodeNext",
+                  strict: true,
+                  composite: true,
+                  declarationMap: true,
+                  rootDir: "..",
+                  outDir: `../out-${p}`,
+                  paths: { "@platform": [`../impl/${p}.ts`] },
+                },
+                files: ["../shared.ts", `../impl/${p}.ts`],
+              }),
+            );
+            await buildTsProject(host.rootDir, `${p}/tsconfig.json`);
+          }
+          host.writeText(
+            "a/app.ts",
+            platforms
+              .map(
+                (p) =>
+                  `import { read as ${p} } from "../out-${p}/shared.js"; export function read${p}(){return ${p}();}`,
+              )
+              .join("\n"),
+          );
+        },
+      },
+      async (host) => {
+        for (const order of [platforms, platforms.toReversed()]) {
+          for (const redirectDisabled of [true, false]) {
+            host.writeText(
+              "a/tsconfig.json",
+              JSON.stringify({
+                compilerOptions: {
+                  module: "NodeNext",
+                  disableSourceOfProjectReferenceRedirect: redirectDisabled,
+                },
+                files: ["app.ts"],
+                references: order.map((p) => ({ path: `../${p}` })),
+              }),
+            );
+            const session = await openProject({
+              cwd: host.rootDir,
+              projects: [
+                ...order.map((p) => `${p}/tsconfig.json`),
+                "a/tsconfig.json",
+              ],
+              summaries: {
+                packs: [
+                  defineSummaries({
+                    id: "cleanup",
+                    entries: [
+                      {
+                        match: {
+                          module: "impl/web.ts",
+                          memberPath: ["Ticket", "prototype", "dispose"],
+                        },
+                        effects: {
+                          completeness: "complete",
+                          resourceOps: [
+                            { kind: "disposes-target", target: "receiver" },
+                          ],
+                        },
+                      },
+                    ],
+                  }),
+                ],
+              },
+            });
+            try {
+              for (const p of order) {
+                const ctx = session.project(`${p}/tsconfig.json`);
+                const [fn] = await ctx.findSyntax({
+                  files: ["shared.ts"],
+                  kinds: ["FunctionDeclaration"],
+                });
+                assert.ok(fn);
+                const [cleanup] = await ctx.instanceCleanup({
+                  scopes: [fn.ref],
+                });
+                assert.ok(cleanup);
+                assert.deepEqual(
+                  cleanup.disposedInstances.map((r) => [
+                    r.location.file,
+                    r.location.line,
+                  ]),
+                  p === "web" ? [["impl/web.ts", 2]] : [],
+                  order.join(","),
+                );
+              }
+              const a = session.project("a/tsconfig.json");
+              const wrappers = await a.findSyntax({
+                files: ["a/app.ts"],
+                kinds: ["FunctionDeclaration"],
+              });
+              for (const p of order) {
+                const wrapper = wrappers.find((fn) =>
+                  fn.text.includes(`read${p}()`),
+                );
+                assert.ok(wrapper);
+                for (const lookupFiles of [undefined, []]) {
+                  const [cleanup] = await a.instanceCleanup({
+                    scopes: [wrapper.ref],
+                    ...(lookupFiles && { lookupFiles }),
+                  });
+                  assert.ok(cleanup);
+                  assert.deepEqual(
+                    cleanup.disposedInstances.map((r) => [
+                      r.location.file,
+                      r.location.line,
+                    ]),
+                    p === "web" ? [["impl/web.ts", 2]] : [],
+                    `follow ${p}: ${order.join(",")}`,
+                  );
+                }
+              }
+              if (order[0] === "node" && !redirectDisabled) {
+                host.writeText(
+                  "node/tsconfig.json",
+                  host.readText("web/tsconfig.json"),
+                );
+                await session.update({ changed: ["node/tsconfig.json"] });
+                const node = session.project("node/tsconfig.json");
+                const [fn] = await node.findSyntax({
+                  files: ["shared.ts"],
+                  kinds: ["FunctionDeclaration"],
+                });
+                assert.ok(fn);
+                const [cleanup] = await node.instanceCleanup({
+                  scopes: [fn.ref],
+                });
+                assert.ok(cleanup);
+                assert.deepEqual(
+                  cleanup.disposedInstances.map((r) => r.location.file),
+                  ["impl/web.ts"],
+                );
+              }
+            } finally {
+              await session.close();
+            }
+          }
+        }
+      },
+    );
+  });
+
   for (const disableSourceOfProjectReferenceRedirect of [false, true]) {
     const mapping = disableSourceOfProjectReferenceRedirect
       ? "declaration map"

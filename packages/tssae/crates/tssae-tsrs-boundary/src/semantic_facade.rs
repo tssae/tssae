@@ -916,7 +916,7 @@ pub struct SemanticModelBridge<'a> {
     signature_ids: RefCell<FxHashMap<P<Signature>, SignatureId>>,
     decl_summary_cache: RefCell<FxHashMap<SyntaxId, Option<DeclarationSummaryData>>>,
     symbol_at_syntax_cache: RefCell<FxHashMap<SyntaxId, Option<SymbolId>>>,
-    impl_cache: RefCell<FxHashMap<(SyntaxId, bool, *const Program), ImplementationFact>>,
+    impl_cache: RefCell<FxHashMap<(SyntaxId, Option<SyntaxId>), ImplementationFact>>,
 }
 
 impl<'a> SemanticModelBridge<'a> {
@@ -1063,49 +1063,35 @@ impl<'a> SemanticModelBridge<'a> {
         &self,
         caller: &'static Program,
         sf: P<SourceFile>,
+        declaration_output: Option<&tsrs_core::tspath::Path>,
     ) -> &'static Program {
-        let owns_source = |p: &Program| {
-            p.get_source_file_by_path(sf.path())
-                .is_some_and(|file| is_project_source_file(p, file))
-        };
-        if self.workspace_programs.is_empty() || owns_source(caller) {
-            return caller;
+        let owners = crate::impl_resolution::implementation_owners(
+            caller,
+            sf,
+            declaration_output,
+            &self.workspace_programs,
+        );
+        match owners.as_slice() {
+            [owner] => owner,
+            _ => caller,
         }
-        let mut owners = self
-            .workspace_programs
-            .iter()
-            .copied()
-            .filter(|&p| owns_source(p));
-        let Some(first) = owners.next() else {
-            return caller;
-        };
-        let Some(second) = owners.next() else {
-            return first;
-        };
-        let config = caller.command_line();
-        let mut referenced = [first, second].into_iter().chain(owners).filter(|p| {
-            config
-                .resolved_project_reference_paths()
-                .iter()
-                .any(|path| path == p.command_line().config_name())
-        });
-        referenced
-            .next()
-            .filter(|_| referenced.next().is_none())
-            .unwrap_or(caller)
     }
 
     fn program_for_node(&self, node: P<Node>) -> &'static Program {
         let Some(sf) = get_source_file_of_node(node) else {
             return self.program;
         };
+        self.program_for_source_file(sf)
+    }
+
+    pub(crate) fn program_for_source_file(&self, sf: P<SourceFile>) -> &'static Program {
         if self.workspace_programs.is_empty() {
             return self.program;
         }
         self.source_programs
             .borrow_mut()
             .entry(sf)
-            .or_insert_with(|| self.implementation_program(self.program, sf))
+            .or_insert_with(|| self.implementation_program(self.program, sf, None))
     }
 
     fn with_node_checker<R>(
@@ -1169,19 +1155,34 @@ impl<'a> SemanticModelBridge<'a> {
     fn ensure_file_index_for_sf(&self, sf: P<SourceFile>) -> Option<FileId> {
         let file_ids = self.file_ids.as_ref()?;
         let rel_file = relative_to_cwd(self.cwd, sf.file_name());
-        let file_id = file_ids.write().ok()?.intern(&rel_file);
-        let sf_addr = std::ptr::from_ref(&*sf) as usize;
-        if let Some(indices_cell) = &self.file_indices {
-            let mut indices = indices_cell.borrow_mut();
-            let needs_rebuild = indices
-                .get(&file_id)
-                .is_none_or(|existing| existing.source_file_addr != sf_addr);
-            if needs_rebuild {
-                let built = Arc::new(FileSyntaxIndex::build(file_id, rel_file, sf));
-                indices.insert(file_id, built);
-            }
-        }
+        let owner = self.program_for_source_file(sf);
+        let file_id = file_ids
+            .write()
+            .ok()?
+            .intern(owner.command_line().config_name(), &rel_file);
+        self.index_for_project_file(file_id, sf)?;
         Some(file_id)
+    }
+
+    pub(crate) fn index_for_project_file(
+        &self,
+        file: FileId,
+        sf: P<SourceFile>,
+    ) -> Option<Arc<FileSyntaxIndex>> {
+        let mut indices = self.file_indices.as_ref()?.borrow_mut();
+        let sf_addr = std::ptr::from_ref(&*sf) as usize;
+        if let Some(index) = indices.get(&file)
+            && index.source_file_addr == sf_addr
+        {
+            return Some(Arc::clone(index));
+        }
+        let index = Arc::new(FileSyntaxIndex::build(
+            file,
+            relative_to_cwd(self.cwd, sf.file_name()),
+            sf,
+        ));
+        indices.insert(file, Arc::clone(&index));
+        Some(index)
     }
 
     pub fn intern_syntax_if_indexed(&self, node: P<Node>) -> Option<SyntaxId> {
@@ -1194,7 +1195,11 @@ impl<'a> SemanticModelBridge<'a> {
             && let Some(sf) = get_source_file_of_node(node)
         {
             let rel_file = relative_to_cwd(self.cwd, sf.file_name());
-            let fid = file_ids.read().ok().and_then(|reg| reg.get(&rel_file))?;
+            let owner = self.program_for_source_file(sf);
+            let fid = file_ids
+                .read()
+                .ok()?
+                .get(owner.command_line().config_name(), &rel_file)?;
             if let Some(idx) = indices_cell.borrow().get(&fid)
                 && idx.source_file_addr == std::ptr::from_ref(&*sf) as usize
             {
@@ -1238,6 +1243,18 @@ impl<'a> SemanticModelBridge<'a> {
                 .get(&syntax.file_id())
                 .and_then(|idx| idx.node_for_syntax_id(syntax))
         {
+            // A cached call graph carries the file identity of the specific implementation.
+            if self.workspace_programs.len() > 1
+                && let Some(sf) = get_source_file_of_node(node)
+                && let Some(registry) = self.file_ids.as_ref().and_then(|ids| ids.read().ok())
+                && let Some(project) = registry.project(syntax.file_id())
+                && let Some(owner) = self
+                    .workspace_programs
+                    .iter()
+                    .find(|p| p.command_line().config_name() == project)
+            {
+                self.source_programs.borrow_mut().insert(sf, owner);
+            }
             return Some(node);
         }
         self.syntax.borrow().get_node(syntax)
@@ -1617,10 +1634,22 @@ impl SemanticModelBridge<'_> {
         outcome: FacadeImplementationOutcome,
     ) -> ImplementationFact {
         match outcome {
-            FacadeImplementationOutcome::Resolved(target) => {
+            FacadeImplementationOutcome::Resolved(mut target) => {
                 if let Some(sf) = get_source_file_of_node(target.declaration_node) {
-                    let owner = self.implementation_program(caller, sf);
-                    self.source_programs.borrow_mut().insert(sf, owner);
+                    let owner =
+                        self.implementation_program(caller, sf, target.declaration_output.as_ref());
+                    if let Some(local) =
+                        crate::impl_resolution::node_in_program(target.declaration_node, owner)
+                        && local != target.declaration_node
+                    {
+                        target.declaration_node = local;
+                        target.declaration_symbol = local.symbol();
+                        target.fn_node = target
+                            .fn_node
+                            .and_then(|n| crate::impl_resolution::node_in_program(n, owner));
+                    }
+                    let source = get_source_file_of_node(target.declaration_node).unwrap_or(sf);
+                    self.source_programs.borrow_mut().insert(source, owner);
                 }
                 let Some(declaration_syntax) = self.intern_syntax(target.declaration_node) else {
                     return ImplementationFact::External {
@@ -1947,12 +1976,7 @@ impl SemanticModel for SemanticModelBridge<'_> {
         };
 
         let context = call_node.unwrap_or(target_node);
-        let caller = self.program_for_node(context);
-        let cache_key = (
-            decl_or_node_syntax,
-            call_node == Some(target_node),
-            std::ptr::from_ref(caller),
-        );
+        let cache_key = (decl_or_node_syntax, call_site_syntax);
         if let Some(cached) = self.impl_cache.borrow().get(&cache_key) {
             return cached.clone();
         }
@@ -1983,7 +2007,7 @@ impl SemanticModel for SemanticModelBridge<'_> {
             let mut facade = SemanticFacade::new(self.cwd, program, checker);
             self.convert_facade_impl_outcome(
                 program,
-                facade.resolve_implementation(input, &self.workspace_programs, sm_cache),
+                facade.resolve_implementation(input, call_node, &self.workspace_programs, sm_cache),
             )
         });
         self.impl_cache.borrow_mut().insert(cache_key, fact.clone());

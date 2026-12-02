@@ -5,7 +5,7 @@ use std::{
     time::Instant,
 };
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tssae_analysis::{
@@ -293,10 +293,11 @@ pub enum HandlePayload {
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub enum HandleInternKey {
-    Syntax(String, BoundaryNode),
+    Syntax(String, BoundaryNode, Vec<String>),
     Declaration {
         project_id: String,
         node: BoundaryNode,
+        source_projects: Vec<String>,
     },
     Call(String, BoundaryNode),
     Signature {
@@ -317,6 +318,8 @@ pub enum HandleInternKey {
 }
 
 pub struct HandleEntry {
+    /// Effective compiler projects for syntax reached through an implementation mapping.
+    pub source_projects: Vec<String>,
     pub project_id: String,
     pub payload: HandlePayload,
 }
@@ -360,12 +363,37 @@ impl SnapshotState {
         self.snapshot_data.workspace_programs()
     }
 
-    fn alloc_handle(&mut self, prefix: &str, project_id: &str, payload: HandlePayload) -> String {
+    /// Physical lookup paths include every compiler-project interpretation of that file.
+    pub fn lookup_file_ids(
+        &self,
+        files: &[String],
+        programs: &[BoundaryProgram],
+    ) -> FxHashSet<FileId> {
+        let mut ids = FxHashSet::default();
+        if let Ok(mut registry) = self.file_ids.write() {
+            for file in files {
+                let path = normalize_path(file);
+                for program in programs {
+                    ids.insert(registry.intern(program.config_name(), &path));
+                }
+            }
+        }
+        ids
+    }
+
+    fn alloc_handle(
+        &mut self,
+        prefix: &str,
+        project_id: &str,
+        payload: HandlePayload,
+        source_projects: &[String],
+    ) -> String {
         self.next_handle_id += 1;
         let id = format!("{prefix}:{}:{}", self.snapshot_id, self.next_handle_id);
         self.handles.insert(
             id.clone(),
             HandleEntry {
+                source_projects: source_projects.to_vec(),
                 project_id: project_id.to_string(),
                 payload,
             },
@@ -383,18 +411,31 @@ impl SnapshotState {
         if let Some(existing) = self.handle_intern.get(&key) {
             return existing.clone();
         }
-        let id = self.alloc_handle(prefix, project_id, payload);
+        let source_projects = match &key {
+            HandleInternKey::Syntax(_, _, projects)
+            | HandleInternKey::Declaration {
+                source_projects: projects,
+                ..
+            } => projects.as_slice(),
+            _ => &[],
+        };
+        let id = self.alloc_handle(prefix, project_id, payload, source_projects);
         self.handle_intern.insert(key, id.clone());
         id
     }
 
     pub fn alloc_syntax(&mut self, project_id: &str, node: BoundaryNode) -> String {
-        self.alloc_interned_handle(
-            "syn",
-            project_id,
-            HandleInternKey::Syntax(project_id.to_string(), node),
-            HandlePayload::Syntax(node),
-        )
+        self.alloc_source_syntax(project_id, node, &[])
+    }
+
+    pub fn alloc_source_syntax(
+        &mut self,
+        project_id: &str,
+        node: BoundaryNode,
+        source_projects: &[String],
+    ) -> String {
+        let key = HandleInternKey::Syntax(project_id.to_string(), node, source_projects.to_vec());
+        self.alloc_interned_handle("syn", project_id, key, HandlePayload::Syntax(node))
     }
 
     pub fn alloc_declaration(
@@ -403,7 +444,18 @@ impl SnapshotState {
         node: BoundaryNode,
         symbol: Option<BoundarySymbol>,
     ) -> String {
+        self.alloc_source_declaration(project_id, node, symbol, &[])
+    }
+
+    pub fn alloc_source_declaration(
+        &mut self,
+        project_id: &str,
+        node: BoundaryNode,
+        symbol: Option<BoundarySymbol>,
+        source_projects: &[String],
+    ) -> String {
         let key = HandleInternKey::Declaration {
+            source_projects: source_projects.to_vec(),
             project_id: project_id.to_string(),
             node,
         };
@@ -422,13 +474,12 @@ impl SnapshotState {
             }
             return existing_id;
         }
-        let id = self.alloc_handle(
+        self.alloc_interned_handle(
             "dec",
             project_id,
+            key,
             HandlePayload::Declaration { node, symbol },
-        );
-        self.handle_intern.insert(key, id.clone());
-        id
+        )
     }
 
     pub fn alloc_call(&mut self, project_id: &str, node: BoundaryNode) -> String {
@@ -496,7 +547,7 @@ impl SnapshotState {
         }
         let idx = self.instances.len();
         self.instances.push(data);
-        let handle_id = self.alloc_handle("ins", project_id, HandlePayload::Instance(idx));
+        let handle_id = self.alloc_handle("ins", project_id, HandlePayload::Instance(idx), &[]);
         self.instance_handles.insert(key, handle_id.clone());
         handle_id
     }
@@ -623,10 +674,9 @@ impl SnapshotState {
             ));
         };
         let rel_file = sf.rel_path(&self.cwd);
-        let file_id = self
-            .file_ids
-            .write()
-            .map_or(FileId(0), |mut reg| reg.intern(&rel_file));
+        let file_id = self.file_ids.write().map_or(FileId(0), |mut reg| {
+            reg.intern(program.config_name(), &rel_file)
+        });
         let source_file_addr = sf.addr();
         let file_index = self
             .file_syntax_indices
@@ -1402,20 +1452,37 @@ fn inherit_snapshot_caches(
     };
     let recomputed_set: BTreeSet<&str> = recomputed_files.iter().map(String::as_str).collect();
     let removed_set: BTreeSet<&str> = removed_files.iter().map(String::as_str).collect();
-    let new_source_file_addrs = new_snapshot_data.source_file_addrs(cwd);
+    // A shared AST may survive a change to just one owner's module resolution options.
+    let old_programs = prev.workspace_programs();
+    let new_programs = new_snapshot_data.workspace_programs();
+    let reusable_programs: FxHashMap<_, _> = new_programs
+        .iter()
+        .filter(|new| {
+            old_programs.iter().any(|old| {
+                old.config_name() == new.config_name()
+                    && old.has_same_module_resolution_layout(**new)
+            })
+        })
+        .map(|program| (program.config_name(), program))
+        .collect();
+    let registry = prev.file_ids.read().ok();
+    let is_reusable = |file: FileId, path: &str, addr| {
+        !recomputed_set.contains(path)
+            && !removed_set.contains(path)
+            && registry
+                .as_ref()
+                .and_then(|ids| ids.project(file))
+                .and_then(|project| reusable_programs.get(project))
+                .and_then(|p| p.module_dependency_file(cwd, path))
+                .is_some_and(|sf| sf.addr() == addr)
+    };
     let (ir_cache, files_reused, files_invalidated) =
         SnapshotIrCache::inherit_from(&prev.ir_cache, |entry| {
-            !recomputed_set.contains(entry.rel_file.as_str())
-                && !removed_set.contains(entry.rel_file.as_str())
-                && new_source_file_addrs.get(entry.rel_file.as_str())
-                    == Some(&entry.source_file_addr)
+            is_reusable(entry.file_id, &entry.rel_file, entry.source_file_addr)
         });
     let mut file_syntax_indices = FxHashMap::default();
     for (&fid, idx) in &prev.file_syntax_indices {
-        if !recomputed_set.contains(idx.rel_file.as_str())
-            && !removed_set.contains(idx.rel_file.as_str())
-            && new_source_file_addrs.get(idx.rel_file.as_str()) == Some(&idx.source_file_addr)
-        {
+        if is_reusable(fid, &idx.rel_file, idx.source_file_addr) {
             file_syntax_indices.insert(fid, Arc::clone(idx));
         }
     }

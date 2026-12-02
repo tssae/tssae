@@ -131,6 +131,7 @@ pub enum CallEffectsOutcome {
 #[derive(Clone, Debug)]
 pub struct CallEffectsBatchOutcome {
     pub results: Vec<CallEffectsOutcome>,
+    pub visited_files: FxHashSet<FileId>,
     pub conflict: Option<SummaryConflictError>,
 }
 
@@ -206,15 +207,19 @@ pub fn analyze_call_effects_on_ir(
     };
 
     let mut results = Vec::with_capacity(targets.len());
+    let mut visited_files = FxHashSet::default();
     for target in targets {
         if analyzer.conflict.is_some() {
             break;
         }
-        results.push(analyzer.analyze_target(*target));
+        let mut visited = VisitedEffectScopes::default();
+        results.push(analyzer.analyze_target(*target, &mut visited));
+        visited_files.extend(visited.keys().map(|(ir, _, _, _)| ir.file));
     }
 
     let outcome = CallEffectsBatchOutcome {
         results,
+        visited_files,
         conflict: analyzer.conflict.take(),
     };
     drop(analyzer);
@@ -234,17 +239,20 @@ struct CallEffectsAnalyzer<'a> {
 }
 
 impl CallEffectsAnalyzer<'_> {
-    fn analyze_target(&mut self, target: CallEffectsTargetSpec) -> CallEffectsOutcome {
+    fn analyze_target(
+        &mut self,
+        target: CallEffectsTargetSpec,
+        visited: &mut VisitedEffectScopes,
+    ) -> CallEffectsOutcome {
         let mut out = CollectedEffects::default();
-        let mut visited = VisitedEffectScopes::default();
 
-        if self.try_collect_direct_or_expr(target.syntax, &mut visited, &mut out) {
+        if self.try_collect_direct_or_expr(target.syntax, visited, &mut out) {
             return finalize_outcome(out);
         }
 
         if let Some(decl) = self.semantic.resolve_declaration(target.syntax) {
             if let Some(syn) = decl.callable_syntax.or(decl.initializer_syntax)
-                && self.try_collect_direct_or_expr(syn, &mut visited, &mut out)
+                && self.try_collect_direct_or_expr(syn, visited, &mut out)
             {
                 return finalize_outcome(out);
             }

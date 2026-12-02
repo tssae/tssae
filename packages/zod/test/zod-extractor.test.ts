@@ -128,6 +128,8 @@ void describe("@tssae/zod", () => {
   void it("preserves field presence through built-in string methods at schemas and parse calls", async () => {
     const valid = {
       chained: " x ",
+      errorMessage: " text ",
+      errorOptions: " options ",
       length: "x",
       trimmed: " x ",
       formatted: "x@example.org",
@@ -138,6 +140,8 @@ void describe("@tssae/zod", () => {
     assert.deepEqual(parseStrings(valid).data, {
       ...valid,
       chained: "x",
+      errorMessage: "text",
+      errorOptions: "options",
       trimmed: "x",
       normalized: "É",
       defaulted: "fallback",
@@ -190,6 +194,8 @@ void describe("@tssae/zod", () => {
           );
           const required = [
             "chained",
+            "errorMessage",
+            "errorOptions",
             "formatted",
             "length",
             "normalized",
@@ -244,10 +250,11 @@ void describe("@tssae/zod", () => {
               "nullishDefault",
             ])
               assert.equal(row.fields[name]?.nullable, true);
-            assert.equal(row.fields.chained?.nullable, false);
+            for (const name of ["chained", "errorMessage", "errorOptions"])
+              assert.equal(row.fields[name]?.nullable, false);
             assert.ok(
               row.fields.chained?.evidence?.some(
-                (ev) => ev.at?.file === "src/strings.ts" && ev.at.line === 4,
+                (ev) => ev.at?.file === "src/strings.ts" && ev.at.line === 7,
               ),
             );
           }
@@ -281,6 +288,9 @@ void describe("@tssae/zod", () => {
     });
     const values = {
       known: " x ",
+      coerceOptions: null,
+      changedOptions: null,
+      overwrittenDefault: "null",
       nonoptionalTransform: "x",
       customOptional: null,
       parensCoerce: null,
@@ -294,6 +304,9 @@ void describe("@tssae/zod", () => {
     };
     assert.deepEqual(parseMixed(values).data, {
       known: "x",
+      coerceOptions: "null",
+      changedOptions: "null",
+      overwrittenDefault: null,
       customOptional: null,
       nonoptionalTransform: null,
       nullishTransform: null,
@@ -368,6 +381,8 @@ void describe("@tssae/zod", () => {
               fields.sort(),
               "presentFields" in row
                 ? [
+                    "changedOptions",
+                    "coerceOptions",
                     "coerced",
                     "custom",
                     "customOptional",
@@ -378,11 +393,14 @@ void describe("@tssae/zod", () => {
                     "nonoptionalTransform",
                     "nullishTransform",
                     "overwritten",
+                    "overwrittenDefault",
                     "parensCoerce",
                     "transformed",
                     "wrapped",
                   ]
                 : [
+                    "changedOptions",
+                    "coerceOptions",
                     "coerced",
                     "custom",
                     "customOptional",
@@ -390,6 +408,7 @@ void describe("@tssae/zod", () => {
                     "label",
                     "narrowed",
                     "overwritten",
+                    "overwrittenDefault",
                     "parensCoerce",
                   ],
             );

@@ -43,16 +43,16 @@ void describe("tssae first-party implementation resolution", () => {
         files: {
           "package.json": '{"type":"module","private":true}',
           [shared]: [
-            'import { pick as common, details } from "@common";',
+            'import { pick as common, details, nested } from "@common";',
             'import { pick as runtime } from "@runtime";',
-            "export function entry(x = common(), y = runtime(), info = details()) { return x + y; }",
+            "export function entry(x = common(), y = runtime(), info = details(), box = nested()) { return x + y; }",
           ].join("\n"),
         },
         setup: async (host) => {
           for (const name of ["common", ...platforms]) {
             host.writeText(
               `impl/${name}.ts`,
-              `export function pick() { return "${name}" as const; }`,
+              `export class Token { private brand = 1; ${name}Only = true; } export function pick() { return "${name}" as const; }`,
             );
           }
           host.writeText(
@@ -60,6 +60,7 @@ void describe("tssae first-party implementation resolution", () => {
             [
               host.readText("impl/common.ts"),
               'import { pick as platform } from "@runtime";',
+              'import { Token as PlatformToken } from "@runtime"; export interface Box { self?: Box; value: PlatformToken }; export function nested(): Box { return { value: new PlatformToken() }; }',
               "export function details() { return { mode: platform() }; }",
             ].join("\n"),
           );
@@ -135,7 +136,12 @@ void describe("tssae first-party implementation resolution", () => {
                   rows.map(
                     (r) => r.status === "resolved" && r.implementation.file,
                   ),
-                  ["impl/common.ts", `impl/${p}.ts`, "impl/common.ts"],
+                  [
+                    "impl/common.ts",
+                    `impl/${p}.ts`,
+                    "impl/common.ts",
+                    "impl/common.ts",
+                  ],
                 );
               }
               const a = session.project("a/tsconfig.json");
@@ -163,6 +169,29 @@ void describe("tssae first-party implementation resolution", () => {
               const functions = await a.syntaxOf(declarations, {
                 select: { parameters: true },
               });
+              const nestedParams = await a.syntaxOf(
+                functions.map((f) => f.parameters[3]!),
+                { select: { initializer: true } },
+              );
+              const nested = await a.resolveCalls(
+                nestedParams.map((p) => p.initializer!),
+                {
+                  select: {
+                    returnType: true,
+                    signature: true,
+                    calleeDeclaration: true,
+                  },
+                },
+              );
+              assert.ok(nested[0]?.returnType);
+              assert.ok(nested[1]?.returnType);
+              assert.ok(nested[2]?.calleeDeclaration);
+              assert.equal(nested[2]?.returnType, null);
+              assert.equal(nested[2]?.signature, null);
+              assert.equal(
+                nested[2]?.gaps[0]?.kind,
+                "ambiguous-project-resolution",
+              );
               const detailParameters = await a.syntaxOf(
                 functions.map((f) => f.parameters[2]!),
                 { select: { initializer: true } },
@@ -357,16 +386,18 @@ void describe("tssae first-party implementation resolution", () => {
         files: {
           "package.json": '{"type":"module","private":true}',
           "shared.ts": [
-            'import { Resource } from "@platform";',
+            'import { Resource, platform } from "@platform";',
             "export function read() { return readValue(); }",
-            "function readValue() { const r = new Resource(); return r.value; }",
+            "function readValue() { const r = new Resource(); return r.value + platform(); }",
             "export function unused() { function neverInvoked() { return new Resource().value; } return 7; }",
           ].join("\n"),
           "impl/web.ts": [
             "class Ticket { dispose() {} }",
             "export class Resource { get value() { const t = new Ticket(); t.dispose(); return 1; } }",
+            "const state = { web: 1 }; export function platform() { return state.web; }",
           ].join("\n"),
-          "impl/node.ts": "export class Resource { value = 0; }",
+          "impl/node.ts":
+            "export class Resource { value = 0; } const state = { node: 1 }; export function platform() { return state.node; }",
         },
         setup: async (host) => {
           for (const p of platforms) {
@@ -507,6 +538,57 @@ void describe("tssae first-party implementation resolution", () => {
                 assert.equal(row.status, "resolved");
                 return row.implementation.declaration;
               });
+              const callRefs = (
+                await a.resolveCalls(calls.map((c) => c.ref))
+              ).map((r) => {
+                assert.ok(r.call);
+                return r.call;
+              });
+              for (const targets of [declarations, callRefs]) {
+                const effects = await a.callEffects({ targets });
+                for (const [index, platform] of platforms.entries()) {
+                  const row = effects[index]!;
+                  assert.equal(row.completeness, "complete");
+                  assert.ok(
+                    row.fieldReads.some((e) => e.propertyName === platform),
+                  );
+                  const graph = await a.calleesOf(row.calls);
+                  assert.ok(
+                    graph.some((g) =>
+                      g.resolvedTargets.some(
+                        (t) =>
+                          t.name === "platform" &&
+                          t.location?.file === `impl/${platform}.ts`,
+                      ),
+                    ),
+                  );
+                }
+                const neutral = effects[2]!;
+                assert.equal(neutral.completeness, "incomplete");
+                assert.ok(
+                  neutral.gaps.some(
+                    (g) => g.kind === "ambiguous-project-resolution",
+                  ),
+                );
+                assert.deepEqual(
+                  neutral.fieldReads.map((e) => [
+                    e.propertyName,
+                    e.location.file,
+                  ]),
+                  [["value", "shared.ts"]],
+                );
+                const graph = await a.calleesOf(neutral.calls);
+                assert.ok(
+                  graph.some(
+                    (g) =>
+                      g.completeness === "incomplete" &&
+                      g.gaps.some(
+                        (gap) => gap.kind === "ambiguous-project-resolution",
+                      ),
+                  ),
+                );
+                assert.equal(effects[3]?.completeness, "complete");
+              }
               const syntax = await a.syntaxOf(declarations);
               for (const scopes of [
                 declarations,

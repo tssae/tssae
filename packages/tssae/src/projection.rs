@@ -1867,6 +1867,21 @@ fn resolve_source_call(
     select: &FacadeCallSelect,
     known_call: bool,
 ) -> Result<(CallProjection, Vec<CallProjection>), RpcErr> {
+    let project = |facade: &mut BoundarySemanticFacade<'_>, local, fields: &FacadeCallSelect| {
+        if known_call {
+            Ok(facade.project_call(local, fields))
+        } else {
+            facade.resolve_call(local, fields)
+        }
+    };
+    if origins.is_empty() {
+        let result = project(
+            &mut BoundarySemanticFacade::new(&snapshot.cwd, program, checker),
+            node,
+            select,
+        );
+        return Ok(((node, result), Vec::new()));
+    }
     let mut compared = select.clone();
     let compare_target = origins.len() > 1
         && (select.callee_declaration
@@ -1878,11 +1893,7 @@ fn resolve_source_call(
         let local = local_node(node, owner, origins)?;
         let (outcome, signature) = {
             let mut facade = BoundarySemanticFacade::new(&snapshot.cwd, owner, checker);
-            let mut outcome = if known_call {
-                Ok(facade.project_call(local, &compared))
-            } else {
-                facade.resolve_call(local, &compared)
-            };
+            let mut outcome = project(&mut facade, local, &compared);
             if origins.len() > 1
                 && let Ok(call) = &mut outcome
             {

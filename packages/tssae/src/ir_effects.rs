@@ -1,6 +1,9 @@
-use std::sync::Arc;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, RwLock},
+};
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
 use tssae_analysis::{
     branch_coverage::ControlFlowPathStep,
@@ -239,26 +242,166 @@ struct MaterializedCallback {
     evidence: Vec<EvidenceItem>,
 }
 
-enum MaterializedCallEffects {
-    Complete {
-        target: String,
-        reads: Vec<MaterializedFieldEffect>,
-        writes: Vec<MaterializedFieldEffect>,
-        effects: Vec<MaterializedFieldEffect>,
-        callbacks: Vec<MaterializedCallback>,
-        calls: Vec<BoundaryNode>,
-        evidence: Vec<EvidenceItem>,
-    },
-    Incomplete {
-        target: String,
-        reads: Vec<MaterializedFieldEffect>,
-        writes: Vec<MaterializedFieldEffect>,
-        effects: Vec<MaterializedFieldEffect>,
-        callbacks: Vec<MaterializedCallback>,
-        calls: Vec<BoundaryNode>,
-        evidence: Vec<EvidenceItem>,
-        gaps: Vec<GapItem>,
-    },
+/// The IR file ID carries the checker of each derived reference, including nested calls.
+struct EffectNodes<'a, 'b> {
+    env: &'a SnapshotIrEnv<'b>,
+    default_owner: Option<&'a str>,
+    track_projects: bool,
+    projects: FxHashMap<BoundaryNode, Vec<String>>,
+}
+
+impl EffectNodes<'_, '_> {
+    fn into_projects(self) -> FxHashMap<BoundaryNode, Vec<String>> {
+        self.projects
+    }
+
+    fn node(&mut self, syntax: SyntaxId) -> Option<BoundaryNode> {
+        let node = self.env.semantic.node_for_syntax(syntax)?;
+        if self.track_projects
+            && let Some(owner) = self
+                .env
+                .semantic
+                .source_project(syntax)
+                .or_else(|| self.default_owner.map(str::to_owned))
+        {
+            let owners = self.projects.entry(node).or_default();
+            if !owners.contains(&owner) {
+                owners.push(owner);
+            }
+        }
+        Some(node)
+    }
+}
+
+struct EffectRefs<'a> {
+    snapshot: &'a mut SnapshotState,
+    project_id: &'a str,
+    origins: &'a [String],
+    projects: &'a FxHashMap<BoundaryNode, Vec<String>>,
+}
+
+impl EffectRefs<'_> {
+    fn syntax(&mut self, node: BoundaryNode) -> String {
+        self.snapshot.alloc_source_syntax(
+            self.project_id,
+            node,
+            self.projects.get(&node).map_or(self.origins, Vec::as_slice),
+        )
+    }
+    fn call(&mut self, node: BoundaryNode) -> String {
+        self.snapshot.alloc_source_call(
+            self.project_id,
+            node,
+            self.projects.get(&node).map_or(self.origins, Vec::as_slice),
+        )
+    }
+    fn declaration(&mut self, node: BoundaryNode, symbol: Option<BoundarySymbol>) -> String {
+        self.snapshot.alloc_source_declaration(
+            self.project_id,
+            node,
+            symbol,
+            self.projects.get(&node).map_or(self.origins, Vec::as_slice),
+        )
+    }
+}
+
+struct MaterializedCallEffects {
+    projects: FxHashMap<BoundaryNode, Vec<String>>,
+    source_at: Option<SourceLocation>,
+    target: String,
+    reads: Vec<MaterializedFieldEffect>,
+    writes: Vec<MaterializedFieldEffect>,
+    effects: Vec<MaterializedFieldEffect>,
+    callbacks: Vec<MaterializedCallback>,
+    calls: Vec<BoundaryNode>,
+    evidence: Vec<EvidenceItem>,
+    gaps: Vec<GapItem>,
+    complete: bool,
+}
+
+fn materialize_call_effects(
+    mut nodes: EffectNodes<'_, '_>,
+    id: String,
+    outcome: CallEffectsOutcome,
+    cwd: &str,
+    choices: &SourceChoices,
+) -> MaterializedCallEffects {
+    let (reads, writes, effects, callbacks, calls, evidence, gaps, complete) = match outcome {
+        CallEffectsOutcome::Complete {
+            field_reads,
+            field_writes,
+            effects,
+            callback_invocations,
+            calls,
+            evidence,
+        } => (
+            field_reads,
+            field_writes,
+            effects,
+            callback_invocations,
+            calls,
+            evidence,
+            vec![],
+            true,
+        ),
+        CallEffectsOutcome::Incomplete {
+            field_reads,
+            field_writes,
+            effects,
+            callback_invocations,
+            calls,
+            evidence,
+            gaps,
+        } => (
+            field_reads,
+            field_writes,
+            effects,
+            callback_invocations,
+            calls,
+            evidence,
+            gaps,
+            false,
+        ),
+    };
+    let calls: Vec<_> = calls.into_iter().filter_map(|s| nodes.node(s)).collect();
+    let source_at = if choices.is_empty() {
+        None
+    } else {
+        calls
+            .iter()
+            .rev()
+            .filter_map(|n| n.relative_location(cwd))
+            .find(|l| {
+                choices
+                    .keys()
+                    .any(|p| tssae_tsrs_boundary::relative_to_cwd(cwd, p) == l.file)
+            })
+    };
+    MaterializedCallEffects {
+        target: id,
+        reads: reads
+            .into_iter()
+            .map(|e| materialize_field_effect(&mut nodes, e))
+            .collect(),
+        writes: writes
+            .into_iter()
+            .map(|e| materialize_field_effect(&mut nodes, e))
+            .collect(),
+        effects: effects
+            .into_iter()
+            .map(|e| materialize_field_effect(&mut nodes, e))
+            .collect(),
+        callbacks: callbacks
+            .into_iter()
+            .map(|c| materialize_callback(&mut nodes, c))
+            .collect(),
+        calls,
+        projects: nodes.into_projects(),
+        source_at,
+        evidence,
+        gaps,
+        complete,
+    }
 }
 
 struct MaterializedOrigin {
@@ -363,16 +506,19 @@ fn resolve_target_node_and_symbol(
     }
 }
 
-fn materialize_decl(env: &SnapshotIrEnv<'_>, decl: DeclTargetRef) -> Option<MaterializedDecl> {
-    let node = env.semantic.node_for_syntax(decl.0)?;
-    let sym = decl.1.and_then(|s| env.semantic.symbol_for_id(s));
+fn materialize_decl(
+    nodes: &mut EffectNodes<'_, '_>,
+    decl: DeclTargetRef,
+) -> Option<MaterializedDecl> {
+    let node = nodes.node(decl.0)?;
+    let sym = decl.1.and_then(|s| nodes.env.semantic.symbol_for_id(s));
     Some((node, sym))
 }
 
-fn materialize_guard(env: &SnapshotIrEnv<'_>, g: GuardConditionData) -> MaterializedGuard {
+fn materialize_guard(nodes: &mut EffectNodes<'_, '_>, g: GuardConditionData) -> MaterializedGuard {
     MaterializedGuard {
-        branch_syntax: env.semantic.node_for_syntax(g.branch_syntax),
-        condition: env.semantic.node_for_syntax(g.condition_syntax),
+        branch_syntax: nodes.node(g.branch_syntax),
+        condition: nodes.node(g.condition_syntax),
         condition_text: g.condition_text,
         direction: g.direction,
         location: g.location,
@@ -380,68 +526,60 @@ fn materialize_guard(env: &SnapshotIrEnv<'_>, g: GuardConditionData) -> Material
 }
 
 fn materialize_field_effect(
-    env: &SnapshotIrEnv<'_>,
+    nodes: &mut EffectNodes<'_, '_>,
     eff: FieldEffectData,
 ) -> MaterializedFieldEffect {
     MaterializedFieldEffect {
         kind: eff.kind,
         property_name: eff.property_name,
         operator: eff.operator,
-        syntax: env.semantic.node_for_syntax(eff.syntax),
-        target_syntax: env.semantic.node_for_syntax(eff.target_syntax),
-        receiver_syntax: env.semantic.node_for_syntax(eff.receiver_syntax),
+        syntax: nodes.node(eff.syntax),
+        target_syntax: nodes.node(eff.target_syntax),
+        receiver_syntax: nodes.node(eff.receiver_syntax),
         receiver_declaration: eff
             .receiver_declaration
-            .and_then(|d| materialize_decl(env, d)),
-        value_syntax: eff
-            .value_syntax
-            .and_then(|s| env.semantic.node_for_syntax(s)),
+            .and_then(|d| materialize_decl(nodes, d)),
+        value_syntax: eff.value_syntax.and_then(|s| nodes.node(s)),
         value_text: eff.value_text,
         location: eff.location,
-        via_call: eff.via_call.and_then(|s| env.semantic.node_for_syntax(s)),
-        enclosing_function: eff
-            .enclosing_function
-            .and_then(|s| env.semantic.node_for_syntax(s)),
-        enclosing_block: eff
-            .enclosing_block
-            .and_then(|s| env.semantic.node_for_syntax(s)),
-        cfg_scope: env
-            .semantic
-            .node_for_syntax(eff.cfg_scope.unwrap_or(eff.syntax)),
+        via_call: eff.via_call.and_then(|s| nodes.node(s)),
+        enclosing_function: eff.enclosing_function.and_then(|s| nodes.node(s)),
+        enclosing_block: eff.enclosing_block.and_then(|s| nodes.node(s)),
+        cfg_scope: nodes.node(eff.cfg_scope.unwrap_or(eff.syntax)),
         guards: eff
             .guards
             .into_iter()
-            .map(|g| materialize_guard(env, g))
+            .map(|g| materialize_guard(nodes, g))
             .collect(),
         evidence: eff.evidence,
     }
 }
 
 fn materialize_callback(
-    env: &SnapshotIrEnv<'_>,
+    nodes: &mut EffectNodes<'_, '_>,
     cb: CallbackInvocationData,
 ) -> MaterializedCallback {
     MaterializedCallback {
         kind: cb.kind,
-        call: env.semantic.node_for_syntax(cb.call_syntax),
-        outer_call: env.semantic.node_for_syntax(cb.outer_call_syntax),
-        syntax: env.semantic.node_for_syntax(cb.syntax),
-        callback_argument: env.semantic.node_for_syntax(cb.callback_argument_syntax),
+        call: nodes.node(cb.call_syntax),
+        outer_call: nodes.node(cb.outer_call_syntax),
+        syntax: nodes.node(cb.syntax),
+        callback_argument: nodes.node(cb.callback_argument_syntax),
         parameter_index: cb.parameter_index,
-        target_declaration: cb.target_declaration.and_then(|d| materialize_decl(env, d)),
-        helper_declaration: cb.helper_declaration.and_then(|d| materialize_decl(env, d)),
+        target_declaration: cb
+            .target_declaration
+            .and_then(|d| materialize_decl(nodes, d)),
+        helper_declaration: cb
+            .helper_declaration
+            .and_then(|d| materialize_decl(nodes, d)),
         resolved_targets: cb
             .resolved_targets
             .into_iter()
-            .filter_map(|d| materialize_decl(env, d))
+            .filter_map(|d| materialize_decl(nodes, d))
             .collect(),
-        enclosing_function: cb
-            .enclosing_function
-            .and_then(|s| env.semantic.node_for_syntax(s)),
-        enclosing_block: cb
-            .enclosing_block
-            .and_then(|s| env.semantic.node_for_syntax(s)),
-        cfg_scope: cb.cfg_scope.and_then(|s| env.semantic.node_for_syntax(s)),
+        enclosing_function: cb.enclosing_function.and_then(|s| nodes.node(s)),
+        enclosing_block: cb.enclosing_block.and_then(|s| nodes.node(s)),
+        cfg_scope: cb.cfg_scope.and_then(|s| nodes.node(s)),
         location: cb.location,
         outer_call_location: cb.outer_call_location,
         evidence: cb.evidence,
@@ -493,50 +631,28 @@ fn materialize_cleanup_site(
 }
 
 fn alloc_field_effect_payload(
-    snapshot: &mut SnapshotState,
-    project_id: &str,
-    origins: &[String],
+    refs: &mut EffectRefs<'_>,
     fallback_node: BoundaryNode,
     mat: MaterializedFieldEffect,
 ) -> FieldEffectPayload {
     let syn_node = mat.syntax.unwrap_or(fallback_node);
-    let syntax = snapshot.alloc_source_syntax(project_id, syn_node, origins);
-    let target_syntax =
-        snapshot.alloc_source_syntax(project_id, mat.target_syntax.unwrap_or(syn_node), origins);
-    let receiver_syntax =
-        snapshot.alloc_source_syntax(project_id, mat.receiver_syntax.unwrap_or(syn_node), origins);
+    let syntax = refs.syntax(syn_node);
+    let target_syntax = refs.syntax(mat.target_syntax.unwrap_or(syn_node));
+    let receiver_syntax = refs.syntax(mat.receiver_syntax.unwrap_or(syn_node));
     let receiver_declaration = mat
         .receiver_declaration
-        .map(|(n, s)| snapshot.alloc_source_declaration(project_id, n, s, origins));
-    let value_syntax = mat
-        .value_syntax
-        .map(|v| snapshot.alloc_source_syntax(project_id, v, origins));
-    let via_call = mat
-        .via_call
-        .map(|c| snapshot.alloc_source_call(project_id, c, origins));
-    let enclosing_function = mat
-        .enclosing_function
-        .map(|f| snapshot.alloc_source_syntax(project_id, f, origins));
-    let enclosing_block = mat
-        .enclosing_block
-        .map(|b| snapshot.alloc_source_syntax(project_id, b, origins));
-    let cfg_scope = mat
-        .cfg_scope
-        .map(|s| snapshot.alloc_source_syntax(project_id, s, origins));
+        .map(|(n, s)| refs.declaration(n, s));
+    let value_syntax = mat.value_syntax.map(|v| refs.syntax(v));
+    let via_call = mat.via_call.map(|c| refs.call(c));
+    let enclosing_function = mat.enclosing_function.map(|f| refs.syntax(f));
+    let enclosing_block = mat.enclosing_block.map(|b| refs.syntax(b));
+    let cfg_scope = mat.cfg_scope.map(|s| refs.syntax(s));
     let guards = mat
         .guards
         .into_iter()
         .map(|g| GuardConditionPayload {
-            branch_syntax: snapshot.alloc_source_syntax(
-                project_id,
-                g.branch_syntax.unwrap_or(syn_node),
-                origins,
-            ),
-            condition: snapshot.alloc_source_syntax(
-                project_id,
-                g.condition.unwrap_or(syn_node),
-                origins,
-            ),
+            branch_syntax: refs.syntax(g.branch_syntax.unwrap_or(syn_node)),
+            condition: refs.syntax(g.condition.unwrap_or(syn_node)),
             condition_text: g.condition_text,
             direction: g.direction,
             location: g.location,
@@ -564,9 +680,7 @@ fn alloc_field_effect_payload(
 }
 
 fn alloc_callback_payload(
-    snapshot: &mut SnapshotState,
-    project_id: &str,
-    origins: &[String],
+    refs: &mut EffectRefs<'_>,
     fallback_node: BoundaryNode,
     cb: MaterializedCallback,
 ) -> CallbackInvocationPayload {
@@ -576,31 +690,21 @@ fn alloc_callback_payload(
     let arg_node = cb.callback_argument.unwrap_or(call_node);
     CallbackInvocationPayload {
         kind: cb.kind,
-        call: snapshot.alloc_source_call(project_id, call_node, origins),
-        outer_call: snapshot.alloc_source_call(project_id, outer_node, origins),
-        syntax: snapshot.alloc_source_syntax(project_id, syn_node, origins),
-        callback_argument: snapshot.alloc_source_syntax(project_id, arg_node, origins),
+        call: refs.call(call_node),
+        outer_call: refs.call(outer_node),
+        syntax: refs.syntax(syn_node),
+        callback_argument: refs.syntax(arg_node),
         parameter_index: cb.parameter_index,
-        target_declaration: cb
-            .target_declaration
-            .map(|(n, s)| snapshot.alloc_source_declaration(project_id, n, s, origins)),
-        helper_declaration: cb
-            .helper_declaration
-            .map(|(n, s)| snapshot.alloc_source_declaration(project_id, n, s, origins)),
+        target_declaration: cb.target_declaration.map(|(n, s)| refs.declaration(n, s)),
+        helper_declaration: cb.helper_declaration.map(|(n, s)| refs.declaration(n, s)),
         resolved_targets: cb
             .resolved_targets
             .into_iter()
-            .map(|(n, s)| snapshot.alloc_source_declaration(project_id, n, s, origins))
+            .map(|(n, s)| refs.declaration(n, s))
             .collect(),
-        enclosing_function: cb
-            .enclosing_function
-            .map(|f| snapshot.alloc_source_syntax(project_id, f, origins)),
-        enclosing_block: cb
-            .enclosing_block
-            .map(|b| snapshot.alloc_source_syntax(project_id, b, origins)),
-        cfg_scope: cb
-            .cfg_scope
-            .map(|s| snapshot.alloc_source_syntax(project_id, s, origins)),
+        enclosing_function: cb.enclosing_function.map(|f| refs.syntax(f)),
+        enclosing_block: cb.enclosing_block.map(|b| refs.syntax(b)),
+        cfg_scope: cb.cfg_scope.map(|s| refs.syntax(s)),
         location: cb.location,
         outer_call_location: cb.outer_call_location,
         evidence: cb.evidence,
@@ -645,10 +749,50 @@ fn alloc_cleanup_site_payload(
     }
 }
 
-type CallEffectsBatchMaterialized = (
-    Vec<(BoundaryNode, MaterializedCallEffects, String)>,
-    Option<tssae_common::SummaryConflictError>,
-);
+type SourceChoices = BTreeMap<String, String>;
+type SourceAlternatives = BTreeMap<String, Vec<String>>;
+
+/// Replay only mappings whose implementation was visited by the behavior query.
+fn source_interpretations<T>(
+    mut evaluate: impl FnMut(&SourceChoices) -> Result<(T, SourceAlternatives), RpcErr>,
+) -> Result<Vec<(SourceChoices, T)>, RpcErr> {
+    let mut pending = vec![SourceChoices::new()];
+    let mut interpretations = Vec::new();
+    while let Some(choices) = pending.pop() {
+        let (materialized, alternatives) = evaluate(&choices)?;
+        if let Some((file, owners)) = alternatives.into_iter().next() {
+            for owner in owners {
+                let mut branch = choices.clone();
+                branch.insert(file.clone(), owner);
+                pending.push(branch);
+            }
+        } else {
+            interpretations.push((choices, materialized));
+        }
+    }
+    Ok(interpretations)
+}
+
+fn visited_source_alternatives(
+    env: &SnapshotIrEnv<'_>,
+    registry: &RwLock<tssae_tsrs_boundary::FileIdRegistry>,
+    cwd: &str,
+    visited: impl Iterator<Item = FileId>,
+) -> SourceAlternatives {
+    let mut alternatives = env.semantic.take_source_alternatives();
+    if !alternatives.is_empty() {
+        let files: FxHashSet<_> = visited.collect();
+        let registry = registry.read().expect("file ID registry");
+        alternatives.retain(|name, owners| {
+            let rel = tssae_tsrs_boundary::relative_to_cwd(cwd, name);
+            owners
+                .iter()
+                .filter_map(|owner| registry.get(owner, &rel))
+                .any(|file| files.contains(&file))
+        });
+    }
+    alternatives
+}
 
 #[expect(
     clippy::too_many_arguments,
@@ -714,15 +858,22 @@ pub fn run_call_effects(
             let cached_field_index = snapshot.ir_field_write_cache.get(owner_id).cloned();
             let summary_index = Arc::clone(&snapshot.summary_index);
 
-            let (materialized, conflict_opt): CallEffectsBatchMaterialized = {
-                let env = SnapshotIrEnv::from_snapshot(
+            let registry = Arc::clone(&snapshot.file_ids);
+            let cwd = snapshot.cwd.clone();
+            let branches = source_interpretations(|choices| {
+                let mut env = SnapshotIrEnv::from_snapshot(
                     snapshot,
                     owner_id,
                     program,
                     &workspace_programs,
                     checker,
                 );
-                if let Some(g) = cached_graph.as_deref()
+                env.set_source_choices(choices);
+                // Project-level caches describe the default interpretation only.
+                let cached_graph = cached_graph.as_deref().filter(|_| choices.is_empty());
+                let cached_field_index =
+                    cached_field_index.as_deref().filter(|_| choices.is_empty());
+                if let Some(g) = cached_graph
                     && let Some(conflict) = &g.conflict
                 {
                     let stats = env.summary_stats.get();
@@ -775,306 +926,200 @@ pub fn run_call_effects(
                     &env,
                     &env,
                     &summary_index,
-                    cached_graph.as_deref(),
-                    cached_field_index.as_deref(),
+                    cached_graph,
+                    cached_field_index,
                 );
                 let stats = env.summary_stats.get();
                 observer.record_summary_lookup_stats(&stats);
 
-                let mat_rows = target_inputs
-                    .into_iter()
+                if let Some(conflict) = batch.conflict {
+                    return Err(conflict_rpc_err(&conflict));
+                }
+                let alternatives = visited_source_alternatives(
+                    &env,
+                    &registry,
+                    &cwd,
+                    batch.visited_files.into_iter(),
+                );
+                let mat_rows: Vec<_> = target_inputs
+                    .iter()
                     .zip(batch.results)
-                    .zip(callee_locations)
-                    .map(|(((handle_id, fallback_node, _), outcome), callee)| {
-                        let mat = match outcome {
-                            CallEffectsOutcome::Complete {
-                                field_reads,
-                                field_writes,
-                                effects,
-                                callback_invocations,
-                                calls,
-                                evidence,
-                            } => MaterializedCallEffects::Complete {
-                                target: handle_id,
-                                reads: field_reads
-                                    .into_iter()
-                                    .map(|e| materialize_field_effect(&env, e))
-                                    .collect(),
-                                writes: field_writes
-                                    .into_iter()
-                                    .map(|e| materialize_field_effect(&env, e))
-                                    .collect(),
-                                effects: effects
-                                    .into_iter()
-                                    .map(|e| materialize_field_effect(&env, e))
-                                    .collect(),
-                                callbacks: callback_invocations
-                                    .into_iter()
-                                    .map(|c| materialize_callback(&env, c))
-                                    .collect(),
-                                calls: calls
-                                    .into_iter()
-                                    .filter_map(|s| env.semantic.node_for_syntax(s))
-                                    .collect(),
-                                evidence,
+                    .zip(&callee_locations)
+                    .map(|(((id, node, _), outcome), callee)| {
+                        let mat = materialize_call_effects(
+                            EffectNodes {
+                                env: &env,
+                                track_projects: workspace_programs.len() > 1,
+                                default_owner: (owner_id != project_id)
+                                    .then_some(program.config_name()),
+                                projects: FxHashMap::default(),
                             },
-                            CallEffectsOutcome::Incomplete {
-                                field_reads,
-                                field_writes,
-                                effects,
-                                callback_invocations,
-                                calls,
-                                evidence,
-                                gaps,
-                            } => MaterializedCallEffects::Incomplete {
-                                target: handle_id,
-                                reads: field_reads
-                                    .into_iter()
-                                    .map(|e| materialize_field_effect(&env, e))
-                                    .collect(),
-                                writes: field_writes
-                                    .into_iter()
-                                    .map(|e| materialize_field_effect(&env, e))
-                                    .collect(),
-                                effects: effects
-                                    .into_iter()
-                                    .map(|e| materialize_field_effect(&env, e))
-                                    .collect(),
-                                callbacks: callback_invocations
-                                    .into_iter()
-                                    .map(|c| materialize_callback(&env, c))
-                                    .collect(),
-                                calls: calls
-                                    .into_iter()
-                                    .filter_map(|s| env.semantic.node_for_syntax(s))
-                                    .collect(),
-                                evidence,
-                                gaps,
-                            },
-                        };
-                        (fallback_node, mat, callee)
+                            id.clone(),
+                            outcome,
+                            &cwd,
+                            choices,
+                        );
+                        (*node, mat, callee.clone())
                     })
                     .collect();
-
                 drop(env);
-                (mat_rows, batch.conflict)
-            };
-
-            if let Some(conflict) = conflict_opt {
-                return Err(conflict_rpc_err(&conflict));
+                Ok((mat_rows, alternatives))
+            })?;
+            let mut rows: Vec<Vec<_>> = (0..targets.len()).map(|_| vec![]).collect();
+            for (choices, results) in branches {
+                let owners = if choices.is_empty() {
+                    owner_id.to_owned()
+                } else {
+                    choices
+                        .values()
+                        .map(|v| tssae_tsrs_boundary::relative_to_cwd(&cwd, v))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                for (row, (node, result, callee)) in rows.iter_mut().zip(results) {
+                    row.push((node, result, callee, owners.clone()));
+                }
             }
-
-            Ok(materialized)
+            Ok(rows)
         },
     )?;
     let mut rows = Vec::with_capacity(targets.len());
     for (id, group) in targets.iter().zip(candidates) {
         let origins = &snapshot.handles[id].source_projects.clone();
-        let (node, _) = resolve_target_node_and_symbol(snapshot, project_id, id)?;
-        let disagreement = crate::source_projects::disagreement(
-            &snapshot.cwd,
+        let mut candidates = group.into_iter().flatten();
+        let (node, mut common, callee, owner) = candidates.next().expect("source project");
+        let mut notes = vec![];
+        for (_, other, other_callee, other_owner) in candidates {
+            let equal = common.intersect(&other, &snapshot.cwd);
+            if !equal || callee != other_callee {
+                if notes.is_empty() {
+                    notes.push(format!("{owner} {callee}"));
+                }
+                notes.push(format!("{other_owner} {other_callee}"));
+            }
+        }
+        if !notes.is_empty() {
+            common.complete = false;
+            common.gaps.push(GapItem::new(
+                "ambiguous-project-resolution",
+                format!(
+                    "Projects disagree on the call target or its effects: {}.",
+                    notes.join(", ")
+                ),
+                common
+                    .source_at
+                    .take()
+                    .or_else(|| node.relative_location(&snapshot.cwd)),
+            ));
+        }
+        let mut refs = EffectRefs {
+            snapshot,
+            project_id,
             origins,
-            Some(node),
-            "call behavior",
-            &group,
-            |(_, outcome, callee)| {
-                let (reads, writes, effects, callbacks, calls, evidence, gaps) = match outcome {
-                    MaterializedCallEffects::Complete {
-                        reads,
-                        writes,
-                        effects,
-                        callbacks,
-                        calls,
-                        evidence,
-                        ..
-                    } => (reads, writes, effects, callbacks, calls, evidence, &[][..]),
-                    MaterializedCallEffects::Incomplete {
-                        reads,
-                        writes,
-                        effects,
-                        callbacks,
-                        calls,
-                        evidence,
-                        gaps,
-                        ..
-                    } => (
-                        reads,
-                        writes,
-                        effects,
-                        callbacks,
-                        calls,
-                        evidence,
-                        gaps.as_slice(),
-                    ),
-                };
-                let fields: Vec<_> = reads
-                    .iter()
-                    .chain(writes)
-                    .chain(effects)
-                    .map(|f| (&f.kind, &f.property_name, &f.location))
-                    .collect();
-                let callbacks: Vec<_> = callbacks.iter().map(|c| &c.location).collect();
-                let calls: Vec<_> = calls
-                    .iter()
-                    .map(|n| n.relative_location(&snapshot.cwd))
-                    .collect();
-                format!("{callee}: {fields:?}, {callbacks:?}, {calls:?}, {evidence:?}, {gaps:?}")
-            },
-        );
-        if let Some(mut gap) = disagreement {
-            let details = origins
-                .iter()
-                .zip(&group)
-                .map(|(origin, (_, _, callee))| {
-                    format!(
-                        "{} resolves to {callee}",
-                        tssae_tsrs_boundary::relative_to_cwd(&snapshot.cwd, origin)
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            gap.message =
-                format!("Projects disagree on the call target or its effects: {details}.");
-            rows.push(CallEffectsRow::Incomplete {
-                target: id.clone(),
-                field_reads: vec![],
-                field_writes: vec![],
-                effects: vec![],
-                callback_invocations: vec![],
-                calls: vec![],
-                evidence: vec![],
-                gaps: vec![gap],
-            });
-            continue;
-        }
-        let (fallback_node, mat, _) = group.into_iter().next().expect("source project");
-        match mat {
-            MaterializedCallEffects::Complete {
+            projects: &common.projects,
+        };
+        let mut allocate = |effects: Vec<_>| {
+            effects
+                .into_iter()
+                .map(|e| alloc_field_effect_payload(&mut refs, node, e))
+                .collect()
+        };
+        let field_reads = allocate(common.reads);
+        let field_writes = allocate(common.writes);
+        let effects = allocate(common.effects);
+        let callback_invocations = common
+            .callbacks
+            .into_iter()
+            .map(|c| alloc_callback_payload(&mut refs, node, c))
+            .collect();
+        let calls = common.calls.into_iter().map(|c| refs.call(c)).collect();
+        let target = common.target;
+        let evidence = common.evidence;
+        rows.push(if common.complete {
+            CallEffectsRow::Complete {
                 target,
-                reads,
-                writes,
+                field_reads,
+                field_writes,
                 effects,
-                callbacks,
+                callback_invocations,
                 calls,
                 evidence,
-            } => {
-                rows.push(CallEffectsRow::Complete {
-                    target,
-                    field_reads: reads
-                        .into_iter()
-                        .map(|e| {
-                            alloc_field_effect_payload(
-                                snapshot,
-                                project_id,
-                                origins,
-                                fallback_node,
-                                e,
-                            )
-                        })
-                        .collect(),
-                    field_writes: writes
-                        .into_iter()
-                        .map(|e| {
-                            alloc_field_effect_payload(
-                                snapshot,
-                                project_id,
-                                origins,
-                                fallback_node,
-                                e,
-                            )
-                        })
-                        .collect(),
-                    effects: effects
-                        .into_iter()
-                        .map(|e| {
-                            alloc_field_effect_payload(
-                                snapshot,
-                                project_id,
-                                origins,
-                                fallback_node,
-                                e,
-                            )
-                        })
-                        .collect(),
-                    callback_invocations: callbacks
-                        .into_iter()
-                        .map(|c| {
-                            alloc_callback_payload(snapshot, project_id, origins, fallback_node, c)
-                        })
-                        .collect(),
-                    calls: calls
-                        .into_iter()
-                        .map(|c| snapshot.alloc_source_call(project_id, c, origins))
-                        .collect(),
-                    evidence,
-                });
             }
-            MaterializedCallEffects::Incomplete {
+        } else {
+            CallEffectsRow::Incomplete {
                 target,
-                reads,
-                writes,
+                field_reads,
+                field_writes,
                 effects,
-                callbacks,
+                callback_invocations,
                 calls,
                 evidence,
-                gaps,
-            } => {
-                rows.push(CallEffectsRow::Incomplete {
-                    target,
-                    field_reads: reads
-                        .into_iter()
-                        .map(|e| {
-                            alloc_field_effect_payload(
-                                snapshot,
-                                project_id,
-                                origins,
-                                fallback_node,
-                                e,
-                            )
-                        })
-                        .collect(),
-                    field_writes: writes
-                        .into_iter()
-                        .map(|e| {
-                            alloc_field_effect_payload(
-                                snapshot,
-                                project_id,
-                                origins,
-                                fallback_node,
-                                e,
-                            )
-                        })
-                        .collect(),
-                    effects: effects
-                        .into_iter()
-                        .map(|e| {
-                            alloc_field_effect_payload(
-                                snapshot,
-                                project_id,
-                                origins,
-                                fallback_node,
-                                e,
-                            )
-                        })
-                        .collect(),
-                    callback_invocations: callbacks
-                        .into_iter()
-                        .map(|c| {
-                            alloc_callback_payload(snapshot, project_id, origins, fallback_node, c)
-                        })
-                        .collect(),
-                    calls: calls
-                        .into_iter()
-                        .map(|c| snapshot.alloc_source_call(project_id, c, origins))
-                        .collect(),
-                    evidence,
-                    gaps,
-                });
+                gaps: common.gaps,
             }
-        }
+        });
     }
 
     Ok(rows)
+}
+
+/// Keep a fact only when all candidate programs agree on its source and evidence.
+fn intersect_facts<T>(facts: &mut Vec<T>, peers: &[T], equal: impl Fn(&T, &T) -> bool) -> bool {
+    let before = facts.len();
+    facts.retain(|fact| peers.iter().any(|peer| equal(fact, peer)));
+    facts.len() == before && before == peers.len()
+}
+
+impl MaterializedCallEffects {
+    fn intersect(&mut self, other: &Self, cwd: &str) -> bool {
+        // Across checkers the same source span can have distinct AST pointers.
+        let mut by_location: FxHashMap<SourceLocation, Vec<&String>> = FxHashMap::default();
+        for (node, owners) in &other.projects {
+            if let Some(at) = node.relative_location(cwd) {
+                by_location.entry(at).or_default().extend(owners);
+            }
+        }
+        for (node, owners) in &mut self.projects {
+            if let Some(peer) = other.projects.get(node) {
+                owners.extend(peer.iter().cloned());
+            } else if let Some(peer) = node
+                .relative_location(cwd)
+                .as_ref()
+                .and_then(|at| by_location.get(at))
+            {
+                owners.extend(peer.iter().map(|o| (*o).clone()));
+            }
+            owners.sort_unstable();
+            owners.dedup();
+        }
+        let mut equal = self.complete == other.complete;
+        for (current, peers) in [
+            (&mut self.reads, &other.reads),
+            (&mut self.writes, &other.writes),
+            (&mut self.effects, &other.effects),
+        ] {
+            equal &= intersect_facts(current, peers, |a, b| {
+                a.kind == b.kind
+                    && a.property_name == b.property_name
+                    && a.operator == b.operator
+                    && a.location == b.location
+                    && a.evidence == b.evidence
+                    && a.value_text == b.value_text
+            });
+        }
+        equal &= intersect_facts(&mut self.callbacks, &other.callbacks, |a, b| {
+            a.kind == b.kind
+                && a.location == b.location
+                && a.parameter_index == b.parameter_index
+                && a.outer_call_location == b.outer_call_location
+                && a.evidence == b.evidence
+        });
+        equal &= intersect_facts(&mut self.calls, &other.calls, |a, b| {
+            a.relative_location(cwd) == b.relative_location(cwd)
+        });
+        equal &= intersect_facts(&mut self.evidence, &other.evidence, PartialEq::eq);
+        equal &= intersect_facts(&mut self.gaps, &other.gaps, PartialEq::eq);
+        equal
+    }
 }
 
 type CleanupBatchMaterialized = (
@@ -1125,9 +1170,7 @@ pub fn run_instance_cleanup(
 
     let cwd = snapshot.cwd.clone();
     let registry = Arc::clone(&snapshot.file_ids);
-    let mut pending = vec![std::collections::BTreeMap::new()];
-    let mut interpretations = Vec::new();
-    while let Some(choices) = pending.pop() {
+    let mut interpretations = source_interpretations(|choices| {
         let (materialized, conflict_opt, alternatives): CleanupBatchMaterialized = {
             let mut env = SnapshotIrEnv::from_snapshot(
                 snapshot,
@@ -1137,7 +1180,7 @@ pub fn run_instance_cleanup(
                 checker,
             );
 
-            env.set_source_choices(&choices);
+            env.set_source_choices(choices);
             let scope_specs: Vec<CleanupScopeSpec> = scope_inputs
                 .iter()
                 .map(|(_, node, origins)| CleanupScopeSpec {
@@ -1226,23 +1269,15 @@ pub fn run_instance_cleanup(
             let stats = env.summary_stats.get();
             observer.record_summary_lookup_stats(&stats);
 
-            let mut alternatives = env.semantic.take_source_alternatives();
-            if !alternatives.is_empty() {
-                let visited_files: FxHashSet<_> = batch
+            let alternatives = visited_source_alternatives(
+                &env,
+                &registry,
+                &cwd,
+                batch
                     .results
                     .iter()
-                    .flat_map(|row| &row.visited_files)
-                    .copied()
-                    .collect();
-                let registry = registry.read().expect("file ID registry");
-                alternatives.retain(|name, owners| {
-                    let rel = tssae_tsrs_boundary::relative_to_cwd(&cwd, name);
-                    owners
-                        .iter()
-                        .filter_map(|owner| registry.get(owner, &rel))
-                        .any(|file| visited_files.contains(&file))
-                });
-            }
+                    .flat_map(|row| row.visited_files.iter().copied()),
+            );
             let mat_scopes = scope_inputs
                 .iter()
                 .cloned()
@@ -1372,16 +1407,8 @@ pub fn run_instance_cleanup(
             return Err(conflict_rpc_err(&conflict));
         }
 
-        if let Some((file, owners)) = alternatives.into_iter().next() {
-            for owner in owners {
-                let mut branch = choices.clone();
-                branch.insert(file.clone(), owner);
-                pending.push(branch);
-            }
-        } else {
-            interpretations.push((choices, materialized));
-        }
-    }
+        Ok((materialized, alternatives))
+    })?;
     let (choices, mut materialized) = interpretations.pop().expect("at least one interpretation");
     for (other_choices, other_rows) in interpretations {
         for ((node, row), (_, other)) in materialized.iter_mut().zip(other_rows) {

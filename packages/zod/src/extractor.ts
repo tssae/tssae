@@ -357,37 +357,6 @@ function isZodRootReceiver(
   return false;
 }
 
-/** Zod 3 also accepts coercion through the string constructor options. */
-function mayCoerceString(
-  tree: AstTree,
-  receiver: AstNode | undefined,
-  options: AstNode | undefined,
-): boolean {
-  const root = unwrapExpression(tree, receiver);
-  if (
-    root?.kind === "PropertyAccessExpression" &&
-    resolveChild(tree, root.name)?.text === "coerce"
-  ) {
-    return true;
-  }
-  const argument = unwrapExpression(tree, options);
-  if (argument === undefined || argument.kind === "StringLiteral") return false;
-  if (argument.kind !== "ObjectLiteralExpression") return true;
-  return argument.children.some((property) => {
-    if (property.kind === "SpreadAssignment") return true;
-    const name = readStaticPropertyName(
-      resolveChild(tree, property.name) ?? property.children[0],
-    );
-    if (name === undefined || name === "coerce") {
-      return (
-        unwrapExpression(tree, resolveChild(tree, property.initializer))
-          ?.text !== "false"
-      );
-    }
-    return false;
-  });
-}
-
 function isDeclaredScalar(typeText: string): boolean {
   const inner = typeText.replace(/^(?:z\.)?ZodOptional<(.+)>$/, "$1");
   return /^(?:z\.)?Zod(?:String|Number|Boolean|BigInt|Date)$/.test(inner);
@@ -960,7 +929,7 @@ class ZodProjectEvaluator {
 
   /** Nested methods can have a declaration location but no package export identity. */
   async zodMethodDeclaration(
-    callee: AstNode | undefined,
+    callee: Pick<AstNode, "ref"> | undefined,
   ): Promise<ResolvedDeclarationInfo | null> {
     if (callee === undefined) {
       return null;
@@ -978,6 +947,126 @@ class ZodProjectEvaluator {
       .slice(1)
       .at(-1);
     return packageFile?.startsWith("zod/") ? declaration : null;
+  }
+
+  /** A const binding fixes the object identity. Other code can still change its coercion flag. */
+  async optionsEscapeConstructor(
+    declaration: ResolvedDeclarationInfo,
+    currentUse: SyntaxRef,
+    nameRef: SyntaxRef | undefined,
+  ): Promise<boolean> {
+    if (!declaration.name || !declaration.location || !declaration.syntax)
+      return true;
+    const refs = await this.#ctx.findSyntax({
+      files: [declaration.location.file],
+      kinds: ["Identifier"],
+      textIncludes: [declaration.name],
+    });
+    for (const ref of refs) {
+      if (
+        ref.text !== declaration.name ||
+        ref.ref.handleId === currentUse.handleId ||
+        ref.ref.handleId === nameRef?.handleId
+      )
+        continue;
+      const binding = await this.resolveDeclaration(ref.ref);
+      if (binding?.syntax?.handleId !== declaration.syntax.handleId) continue;
+      const { file, start, end } = ref.location;
+      const calls = await this.#ctx.findSyntax({
+        kinds: ["CallExpression"],
+        range: { file, start, end, match: "intersects" },
+      });
+      const call = calls.find(
+        (c) => c.arguments?.[0]?.handleId === ref.ref.handleId,
+      );
+      const ctor =
+        call?.expression &&
+        (await this.zodMethodDeclaration({ ref: call.expression }));
+      if (ctor?.name !== "string" && ctor?.name !== "stringType") return true;
+    }
+    return false;
+  }
+
+  /** Structural options can enable coercion even on the ordinary Zod 4 constructor. */
+  async stringOptionsMayCoerce(
+    tree: AstTree,
+    options: AstNode | undefined,
+    visited: ReadonlySet<string>,
+  ): Promise<boolean> {
+    const argument = unwrapExpression(tree, options);
+    if (argument === undefined || argument.kind === "StringLiteral")
+      return false;
+    if (argument.kind !== "ObjectLiteralExpression") {
+      const [type] = await this.#ctx.typeAt([argument.ref]);
+      if (type?.typeText === "string" || typeof type?.literalValue === "string")
+        return false;
+    }
+    if (argument.kind === "Identifier") {
+      const resolved = await this.resolveNodeToInitializer(
+        argument.ref,
+        visited,
+      );
+      if (!resolved?.decl.location || !resolved.decl.syntax) return true;
+      const { file, start, end } = resolved.decl.location;
+      const statements = await this.#ctx.findSyntax({
+        kinds: ["VariableStatement"],
+        range: { file, start, end, match: "intersects" },
+      });
+      if (
+        !statements.some(
+          (s) =>
+            s.location.start <= start &&
+            end <= s.location.end &&
+            /^const\b/.test(s.text.trim()),
+        )
+      )
+        return true;
+      if (
+        await this.stringOptionsMayCoerce(
+          resolved.tree,
+          resolved.initNode,
+          new Set([...visited, resolved.decl.syntax.handleId]),
+        )
+      )
+        return true;
+      return this.optionsEscapeConstructor(
+        resolved.decl,
+        argument.ref,
+        resolved.tree.byHandleId.get(resolved.decl.syntax.handleId)?.name,
+      );
+    }
+    if (argument.kind !== "ObjectLiteralExpression") return true;
+    return argument.children.some((property) => {
+      if (property.kind === "SpreadAssignment") return true;
+      const name = readStaticPropertyName(
+        resolveChild(tree, property.name) ?? property.children[0],
+      );
+      return (
+        name === undefined ||
+        (name === "coerce" &&
+          unwrapExpression(tree, resolveChild(tree, property.initializer))
+            ?.text !== "false")
+      );
+    });
+  }
+
+  /** An ambient factory's declared default contract can be used only at that call itself. */
+  async isDeclaredScalarFactory(
+    tree: AstTree,
+    node: AstNode,
+  ): Promise<boolean> {
+    const call = unwrapExpression(tree, node);
+    if (call?.kind !== "CallExpression") return false;
+    const { calleeNode } = inspectCallCallee(tree, call);
+    if (calleeNode?.kind !== "Identifier") return false;
+    const decl = await this.resolveDeclaration(calleeNode.ref);
+    if (!decl?.location || !decl.syntax) return false;
+    const declaration = await this.#ast.getNode(decl.syntax, decl.location);
+    return (
+      declaration?.node.kind === "FunctionDeclaration" &&
+      declaration.node.body === undefined &&
+      isDeclaredScalar(await this.getTypeText(call.ref))
+    );
   }
 
   async preservesStringPresence(callee: AstNode | undefined): Promise<boolean> {
@@ -1155,7 +1244,7 @@ class ZodProjectEvaluator {
           (await this.zodMethodDeclaration(calleeNode))?.location?.file
             .replaceAll("\\", "/")
             .includes("/zod/v4/") &&
-          isDeclaredScalar(await this.getTypeText(receiverNode.ref));
+          (await this.isDeclaredScalarFactory(tree, receiverNode));
         const applyDefault = (side: FieldSide | undefined): FieldSide =>
           side !== undefined && side.resolved
             ? {
@@ -1333,9 +1422,12 @@ class ZodProjectEvaluator {
         isZodRootReceiver(tree, receiverNode)
       ) {
         // String coercion accepts null and can also turn an omitted field into a string.
+        const root = unwrapExpression(tree, receiverNode);
         if (
           methodName === "string" &&
-          mayCoerceString(tree, receiverNode, args[0])
+          ((root?.kind === "PropertyAccessExpression" &&
+            resolveChild(tree, root.name)?.text === "coerce") ||
+            (await this.stringOptionsMayCoerce(tree, args[0], visited)))
         ) {
           const unknown: UnknownFieldSide = {
             resolved: false,

@@ -20,6 +20,7 @@ export function parseStrings(input: unknown) {
 }
 
 const custom = {
+  trim: () => z.string().nullable().default("custom"),
   optional: () => ({ trim: () => z.string().default("custom") }),
 };
 function dynamicField() {
@@ -31,6 +32,19 @@ const label: LabelValidator = z.coerce.string();
 
 export const mixedSchema = z.object({
   known: z.string().trim(),
+  customOptional: custom.trim().optional(),
+  nonoptionalTransform: z
+    .string()
+    .trim()
+    .transform(() => null)
+    .nonoptional(),
+  nullishTransform: z
+    .string()
+    .trim()
+    .default("fallback")
+    .transform(() => null)
+    .nullish(),
+  parensCoerce: z.coerce.string().trim(),
   custom: custom.optional().trim(),
   transformed: z
     .string()

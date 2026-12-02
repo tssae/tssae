@@ -537,6 +537,7 @@ impl SyntaxView<'_> {
     reason = "Mirrors the four boolean type-classification flags exposed on public TypeAtResult."
 )]
 pub struct BoundaryTypeSummary {
+    pub comparison: Option<String>,
     pub ty: BoundaryType,
     pub enclosing: Option<BoundaryNode>,
     pub type_text: String,
@@ -641,6 +642,8 @@ pub struct BoundaryTypeProperty {
 
 /// Projected semantic fields for a TypeScript type.
 pub struct BoundaryTypeProjection {
+    pub member_types: String,
+    pub argument_types: String,
     pub summary: BoundaryTypeSummary,
     pub union_member_types: Option<Vec<BoundaryType>>,
     pub properties: Option<Vec<BoundaryTypeProperty>>,
@@ -686,6 +689,7 @@ pub enum BoundaryImplementationOutcome {
 
 fn wrap_type_summary(summary: crate::semantic_facade::FacadeTypeSummary) -> BoundaryTypeSummary {
     BoundaryTypeSummary {
+        comparison: None,
         ty: BoundaryType(summary.ty),
         enclosing: summary.enclosing.map(BoundaryNode),
         type_text: summary.type_text,
@@ -754,6 +758,17 @@ impl<'a> BoundarySemanticFacade<'a> {
     #[must_use]
     pub fn raw_signature_declaration_node(sig: BoundarySignature) -> Option<BoundaryNode> {
         SemanticFacade::raw_signature_declaration_node(sig.0).map(BoundaryNode)
+    }
+
+    pub fn compare_type(&mut self, summary: &mut BoundaryTypeSummary) {
+        summary.comparison = Some(
+            self.inner
+                .comparison_type(summary.ty.0, summary.enclosing.map(|n| n.0)),
+        );
+    }
+
+    pub fn unknown_type(&mut self) -> BoundaryTypeSummary {
+        wrap_type_summary(self.inner.unknown_type())
     }
 
     pub fn type_at_location(&mut self, node: BoundaryNode) -> BoundaryTypeSummary {
@@ -861,11 +876,25 @@ impl<'a> BoundarySemanticFacade<'a> {
         ty: BoundaryType,
         enclosing: Option<BoundaryNode>,
         select: &FacadeTypeSelect,
+        compare: bool,
     ) -> BoundaryTypeProjection {
         let proj = self
             .inner
             .project_type(ty.0, enclosing.map(|n| n.0), select);
+        let mut describe = |items: Option<&Vec<P<Type>>>| {
+            if !compare {
+                return String::new();
+            }
+            items
+                .into_iter()
+                .flatten()
+                .map(|ty| self.inner.comparison_type(*ty, enclosing.map(|n| n.0)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         BoundaryTypeProjection {
+            member_types: describe(proj.union_member_types.as_ref()),
+            argument_types: describe(proj.type_arguments.as_ref()),
             summary: wrap_type_summary(proj.summary),
             union_member_types: proj
                 .union_member_types
@@ -1019,15 +1048,28 @@ impl<'a> BoundarySemanticBridge<'a> {
         self.inner.lower_scope_to_ir(scope_node.0, local_scope)
     }
 
+    #[must_use]
+    pub fn source_project(&self, syntax: SyntaxId) -> Option<String> {
+        self.inner.source_project(syntax)
+    }
+
+    pub fn set_source_choices(&mut self, choices: &std::collections::BTreeMap<String, String>) {
+        self.inner.source_choices.clone_from(choices);
+    }
+
+    pub fn take_source_alternatives(&self) -> std::collections::BTreeMap<String, Vec<String>> {
+        self.inner.source_alternatives.take()
+    }
+
     /// Interns a mapped cleanup scope under its effective compiler project.
     ///
     /// # Errors
-    /// Returns a located gap when candidate projects resolve a used import differently.
+    /// Returns a located gap when the scope is unavailable in the selected source project.
     pub fn intern_source_scope(
         &self,
         node: BoundaryNode,
         origins: &[String],
-    ) -> Result<Option<SyntaxId>, GapItem> {
+    ) -> Result<SyntaxId, GapItem> {
         self.inner.intern_source_scope(node.0, origins)
     }
 

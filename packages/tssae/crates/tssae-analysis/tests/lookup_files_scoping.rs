@@ -173,6 +173,7 @@ impl SemanticModel for ScopedTestEnv {
             .cloned()
             .unwrap_or_else(|| "src/entry.ts".to_string());
         ImplementationFact::Resolved(ResolvedImplementationFact {
+            source_projects: Vec::new(),
             file: file.clone(),
             location: self
                 .locations

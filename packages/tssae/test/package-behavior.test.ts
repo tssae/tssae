@@ -43,9 +43,9 @@ void describe("tssae first-party implementation resolution", () => {
         files: {
           "package.json": '{"type":"module","private":true}',
           [shared]: [
-            'import { pick as common } from "@common";',
+            'import { pick as common, details } from "@common";',
             'import { pick as runtime } from "@runtime";',
-            "export function entry(x = common(), y = runtime()) { return x + y; }",
+            "export function entry(x = common(), y = runtime(), info = details()) { return x + y; }",
           ].join("\n"),
         },
         setup: async (host) => {
@@ -55,6 +55,14 @@ void describe("tssae first-party implementation resolution", () => {
               `export function pick() { return "${name}" as const; }`,
             );
           }
+          host.writeText(
+            "impl/common.ts",
+            [
+              host.readText("impl/common.ts"),
+              'import { pick as platform } from "@runtime";',
+              "export function details() { return { mode: platform() }; }",
+            ].join("\n"),
+          );
           for (const platform of platforms) {
             const targets = [`../impl/${platform}.ts`, "../impl/common.ts"];
             const config = `${platform}/tsconfig.json`;
@@ -127,7 +135,7 @@ void describe("tssae first-party implementation resolution", () => {
                   rows.map(
                     (r) => r.status === "resolved" && r.implementation.file,
                   ),
-                  ["impl/common.ts", `impl/${p}.ts`],
+                  ["impl/common.ts", `impl/${p}.ts`, "impl/common.ts"],
                 );
               }
               const a = session.project("a/tsconfig.json");
@@ -155,8 +163,55 @@ void describe("tssae first-party implementation resolution", () => {
               const functions = await a.syntaxOf(declarations, {
                 select: { parameters: true },
               });
+              const detailParameters = await a.syntaxOf(
+                functions.map((f) => f.parameters[2]!),
+                { select: { initializer: true } },
+              );
+              const details = await a.resolveCalls(
+                detailParameters.map((p) => p.initializer!),
+                {
+                  select: {
+                    returnType: true,
+                    signature: true,
+                    calleeDeclaration: true,
+                  },
+                },
+              );
+              assert.ok(details[2]?.calleeDeclaration);
+              assert.equal(details[2]?.returnType, null);
+              assert.equal(details[2]?.signature, null);
+              assert.equal(
+                details[2]?.gaps[0]?.kind,
+                "ambiguous-project-resolution",
+              );
+              const knownTypes = details
+                .slice(0, 2)
+                .map((d) => d.returnType!.ref);
+              const properties = await a.projectTypes(knownTypes, {
+                select: { properties: true, typeText: true },
+              });
+              assert.deepEqual(
+                properties.map((t) => t.typeText),
+                order.map((p) => `{ mode: "${p}"; }`),
+              );
+              const modes = await a.syntaxOf(
+                properties.map(
+                  (t) =>
+                    t.properties.find((p) => p.name === "mode")!.declaration!,
+                ),
+                { select: { initializer: true } },
+              );
+              const targets = await a.resolveImplementations(
+                modes.map((m) => m.initializer!),
+              );
+              assert.deepEqual(
+                targets.map(
+                  (r) => r.status === "resolved" && r.implementation.file,
+                ),
+                order.map((p) => `impl/${p}.ts`),
+              );
               const parameters = await a.syntaxOf(
-                functions.flatMap((f) => f.parameters),
+                functions.flatMap((f) => f.parameters.slice(0, 2)),
                 { select: { initializer: true } },
               );
               const initializers = parameters.map((p) => {
@@ -183,6 +238,30 @@ void describe("tssae first-party implementation resolution", () => {
               const expected = order
                 .flatMap((p) => ["impl/common.ts", `impl/${p}.ts`])
                 .concat("impl/common.ts");
+              const typesAt = await a.typeAt(initializers);
+              assert.deepEqual(
+                typesAt.slice(0, 5).map((row) => row.typeText),
+                expected.map((file) => JSON.stringify(file.slice(5, -3))),
+              );
+              assert.equal(typesAt[5]?.typeText, "unknown");
+              const callees = await a.calleesOf(callRefs);
+              assert.deepEqual(
+                callees
+                  .slice(0, 5)
+                  .map((row) =>
+                    row.resolvedTargets.map((target) => target.location?.file),
+                  ),
+                expected.map((file) => [file]),
+              );
+              const effects = await a.callEffects({ targets: callRefs });
+              assert.deepEqual(
+                effects.slice(0, 5).map((row) => row.completeness),
+                expected.map(() => "complete"),
+              );
+              for (const row of [callees[5], effects[5]]) {
+                assert.equal(row?.completeness, "incomplete");
+                assert.equal(row.gaps[0]?.kind, "ambiguous-project-resolution");
+              }
               const declarationRows = await a.resolveDeclarations(callRefs, {
                 select: { location: true },
               });
@@ -277,8 +356,12 @@ void describe("tssae first-party implementation resolution", () => {
       {
         files: {
           "package.json": '{"type":"module","private":true}',
-          "shared.ts":
-            'import { Resource } from "@platform"; export function read() { const r = new Resource(); return r.value; }',
+          "shared.ts": [
+            'import { Resource } from "@platform";',
+            "export function read() { return readValue(); }",
+            "function readValue() { const r = new Resource(); return r.value; }",
+            "export function unused() { function neverInvoked() { return new Resource().value; } return 7; }",
+          ].join("\n"),
           "impl/web.ts": [
             "class Ticket { dispose() {} }",
             "export class Resource { get value() { const t = new Ticket(); t.dispose(); return 1; } }",
@@ -316,6 +399,9 @@ void describe("tssae first-party implementation resolution", () => {
               .map(
                 (p) =>
                   `import { read as ${p} } from "../out-${p}/shared.js"; export function read${p}(){return ${p}();}`,
+              )
+              .concat(
+                'import { unused } from "../out-neutral/shared.js"; export function readUnused(){ return unused(); }',
               )
               .join("\n"),
           );
@@ -440,10 +526,22 @@ void describe("tssae first-party implementation resolution", () => {
                 );
                 assert.ok(
                   cleanups[2]?.gaps.some(
-                    (g) => g.kind === "ambiguous-project-resolution",
+                    (g) =>
+                      g.kind === "ambiguous-project-resolution" &&
+                      g.at?.file === "shared.ts" &&
+                      g.at.line === 3,
                   ),
                 );
               }
+              const unused = wrappers.find((fn) =>
+                fn.text.includes("readUnused()"),
+              );
+              assert.ok(unused);
+              const [unusedCleanup] = await a.instanceCleanup({
+                scopes: [unused.ref],
+              });
+              assert.deepEqual(unusedCleanup?.disposedInstances, []);
+              assert.deepEqual(unusedCleanup?.gaps, []);
               const neutral = wrappers.find((f) =>
                 f.text.includes("readneutral()"),
               );
@@ -453,7 +551,10 @@ void describe("tssae first-party implementation resolution", () => {
               });
               assert.ok(
                 unknown?.gaps.some(
-                  (g) => g.kind === "ambiguous-project-resolution",
+                  (g) =>
+                    g.kind === "ambiguous-project-resolution" &&
+                    g.at?.file === "shared.ts" &&
+                    g.at.line === 3,
                 ),
               );
               if (order[0] === "node" && !redirectDisabled) {

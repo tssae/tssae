@@ -137,6 +137,8 @@ pub enum ImplementationSourceKind {
 /// Concrete first-party implementation target summary exposed across the boundary.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedImplementationFact {
+    /// Candidate compiler projects of an implementation reached through a declaration mapping.
+    pub source_projects: Vec<String>,
     pub file: String,
     pub location: DiagnosticLocation,
     pub declaration_syntax: SyntaxId,

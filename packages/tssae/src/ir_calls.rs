@@ -183,6 +183,16 @@ impl<'a> SnapshotIrEnv<'a> {
         }
     }
 
+    /// Graph edges and field writes may depend on a neutral declaration mapping.
+    /// Cache each interpretation separately while sharing project-indexed syntax and function IR.
+    pub fn set_source_choices(&mut self, choices: &std::collections::BTreeMap<String, String>) {
+        self.semantic.set_source_choices(choices);
+        if !choices.is_empty() {
+            self.project_id
+                .push_str(&serde_json::to_string(choices).expect("string keys and values"));
+        }
+    }
+
     #[must_use]
     pub fn project_files(&self) -> &[FileId] {
         &self.catalog.project_files
@@ -492,6 +502,7 @@ struct MaterializedBinding {
 }
 
 struct MaterializedImplTarget {
+    source_projects: Vec<String>,
     file: String,
     location: DiagnosticLocation,
     decl_node: BoundaryNode,
@@ -586,6 +597,7 @@ fn materialize_target(
             ImplementationSourceKind::DeclarationMap => FirstPartyResolutionSource::DeclarationMap,
         };
         Some(MaterializedImplTarget {
+            source_projects: imp.source_projects,
             file: imp.file,
             location: imp.location,
             decl_node: imp_decl_node,
@@ -638,17 +650,19 @@ fn materialize_callers_site(
 fn alloc_materialized_bindings(
     snapshot: &mut SnapshotState,
     project_id: &str,
+    argument_origins: &[String],
+    parameter_origins: &[String],
     bindings: Vec<MaterializedBinding>,
 ) -> Vec<CallSiteParameterBindingPayload> {
     bindings
         .into_iter()
         .map(|b| CallSiteParameterBindingPayload {
             argument_index: b.argument_index,
-            argument: snapshot.alloc_syntax(project_id, b.argument_node),
+            argument: snapshot.alloc_source_syntax(project_id, b.argument_node, argument_origins),
             parameter_name: b.parameter_name,
-            parameter_declaration: b
-                .parameter_decl_node
-                .map(|(n, sym)| snapshot.alloc_declaration(project_id, n, sym)),
+            parameter_declaration: b.parameter_decl_node.map(|(n, sym)| {
+                snapshot.alloc_source_declaration(project_id, n, sym, parameter_origins)
+            }),
             is_rest: b.is_rest,
         })
         .collect()
@@ -662,82 +676,191 @@ pub fn run_callees_of(
     targets: &[String],
     observer: &mut ObserveCollector,
 ) -> Result<Vec<CallTargetsRow>, RpcErr> {
-    let mut call_nodes = Vec::with_capacity(targets.len());
-    for handle_id in targets {
-        let node = snapshot.get_call_node(project_id, handle_id)?;
-        call_nodes.push((handle_id.clone(), node));
-    }
-
     let workspace_programs = snapshot.workspace_programs();
     let summary_index = Arc::clone(&snapshot.summary_index);
-    let materialized_rows = collect_materialized_callees(
+    let candidates = crate::source_projects::source_batch(
         snapshot,
         project_id,
         program,
-        &workspace_programs,
         checker,
-        &summary_index,
-        call_nodes,
-        observer,
+        targets,
+        |snapshot, owner_id, owner, checker, ids| {
+            let mut call_nodes = Vec::with_capacity(ids.len());
+            for id in ids {
+                let node = snapshot.get_call_node(project_id, id)?;
+                let node = crate::source_projects::local_node(
+                    node,
+                    owner,
+                    &snapshot.handles[id].source_projects,
+                )?;
+                call_nodes.push((id.clone(), node));
+            }
+            collect_materialized_callees(
+                snapshot,
+                owner_id,
+                owner,
+                &workspace_programs,
+                checker,
+                &summary_index,
+                call_nodes,
+                observer,
+            )
+        },
     )?;
-
-    let mut rows = Vec::with_capacity(materialized_rows.len());
-    for row in materialized_rows {
-        let return_target = snapshot.alloc_syntax(project_id, row.call_node);
-        let mut target_refs = Vec::with_capacity(row.targets.len());
-        let mut resolved_targets = Vec::with_capacity(row.targets.len());
-
-        for t in row.targets {
-            let decl_ref = snapshot.alloc_declaration(project_id, t.decl_node, t.decl_symbol);
-            let impl_payload = t.implementation.map(|imp| ResolvedImplTargetPayload {
-                file: imp.file,
-                location: imp.location,
-                declaration: snapshot.alloc_declaration(project_id, imp.decl_node, imp.decl_symbol),
-                export_name: imp.export_name,
-                package_name: imp.package_name,
-                resolution_source: imp.resolution_source,
-                declaration_file: imp.declaration_file,
-            });
-            let parameter_bindings =
-                alloc_materialized_bindings(snapshot, project_id, t.parameter_bindings);
-            let return_expressions = t
-                .return_expr_nodes
-                .into_iter()
-                .map(|expr| snapshot.alloc_syntax(project_id, expr))
-                .collect();
-            target_refs.push(decl_ref.clone());
-            resolved_targets.push(CallTargetInfoPayload {
-                declaration: decl_ref,
-                name: t.name,
-                location: t.location,
-                is_external: t.is_external,
-                implementation: impl_payload,
-                parameter_bindings,
-                return_expressions,
-            });
+    let mut rows = Vec::with_capacity(targets.len());
+    for (id, group) in targets.iter().zip(candidates) {
+        let origins = &snapshot.handles[id].source_projects.clone();
+        let mut group = group.into_iter();
+        let mut row = group.next().expect("source project");
+        let mut changed = false;
+        let mut descriptions = Vec::new();
+        if group.len() > 0 {
+            descriptions.push(describe_call_targets(&snapshot.cwd, &row.targets));
         }
-
-        if row.is_complete {
-            rows.push(CallTargetsRow::Complete {
-                call: row.call_id,
-                targets: target_refs,
-                resolved_targets,
-                return_target,
-                evidence: row.evidence,
+        for other in group {
+            descriptions.push(describe_call_targets(&snapshot.cwd, &other.targets));
+            let count = row.targets.len();
+            row.targets.retain(|target| {
+                other.targets.iter().any(|peer| {
+                    target.location == peer.location
+                        && target.implementation.as_ref().map(|i| &i.location)
+                            == peer.implementation.as_ref().map(|i| &i.location)
+                })
             });
-        } else {
-            rows.push(CallTargetsRow::Incomplete {
-                call: row.call_id,
-                targets: target_refs,
-                resolved_targets,
-                return_target,
-                evidence: row.evidence,
-                gaps: row.gaps,
-            });
+            changed |= row.targets.len() != count
+                || row.targets.len() != other.targets.len()
+                || row.is_complete != other.is_complete
+                || row.evidence.len() != other.evidence.len()
+                || row.gaps.len() != other.gaps.len()
+                || !row.evidence.iter().all(|e| other.evidence.contains(e))
+                || !row.gaps.iter().all(|g| other.gaps.contains(g));
+            row.evidence.retain(|e| other.evidence.contains(e));
+            row.gaps.retain(|g| other.gaps.contains(g));
         }
+        if changed {
+            let details = origins
+                .iter()
+                .zip(descriptions)
+                .map(|(owner, desc)| {
+                    format!(
+                        "{} resolves to {desc}",
+                        tssae_tsrs_boundary::relative_to_cwd(&snapshot.cwd, owner)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            row.is_complete = false;
+            row.gaps.push(GapItem::new(
+                "ambiguous-project-resolution",
+                format!("Projects disagree on call targets or their evidence: {details}."),
+                row.call_node.relative_location(&snapshot.cwd),
+            ));
+        }
+        rows.push(allocate_callees_row(snapshot, project_id, origins, row));
+    }
+    Ok(rows)
+}
+
+fn describe_call_targets(cwd: &str, targets: &[MaterializedTarget]) -> String {
+    if targets.is_empty() {
+        return "no targets".to_owned();
+    }
+    targets
+        .iter()
+        .map(|target| {
+            crate::source_projects::describe_declaration(
+                cwd,
+                Some(
+                    target
+                        .implementation
+                        .as_ref()
+                        .map_or(target.decl_node, |i| i.decl_node),
+                ),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn allocate_callees_row(
+    snapshot: &mut SnapshotState,
+    project_id: &str,
+    origins: &[String],
+    row: MaterializedCalleesRow,
+) -> CallTargetsRow {
+    let return_target = snapshot.alloc_source_syntax(project_id, row.call_node, origins);
+    let mut target_refs = Vec::with_capacity(row.targets.len());
+    let mut resolved_targets = Vec::with_capacity(row.targets.len());
+
+    for t in row.targets {
+        let target_origins = t
+            .implementation
+            .as_ref()
+            .filter(|i| !i.source_projects.is_empty())
+            .map_or(origins, |i| i.source_projects.as_slice())
+            .to_vec();
+        let decl_ref = snapshot.alloc_source_declaration(
+            project_id,
+            t.decl_node,
+            t.decl_symbol,
+            &target_origins,
+        );
+        let impl_payload = t.implementation.map(|imp| ResolvedImplTargetPayload {
+            file: imp.file,
+            location: imp.location,
+            declaration: snapshot.alloc_source_declaration(
+                project_id,
+                imp.decl_node,
+                imp.decl_symbol,
+                &target_origins,
+            ),
+            export_name: imp.export_name,
+            package_name: imp.package_name,
+            resolution_source: imp.resolution_source,
+            declaration_file: imp.declaration_file,
+        });
+        let parameter_bindings = alloc_materialized_bindings(
+            snapshot,
+            project_id,
+            origins,
+            &target_origins,
+            t.parameter_bindings,
+        );
+        let return_expressions = t
+            .return_expr_nodes
+            .into_iter()
+            .map(|expr| snapshot.alloc_source_syntax(project_id, expr, &target_origins))
+            .collect();
+        target_refs.push(decl_ref.clone());
+        resolved_targets.push(CallTargetInfoPayload {
+            declaration: decl_ref,
+            name: t.name,
+            location: t.location,
+            is_external: t.is_external,
+            implementation: impl_payload,
+            parameter_bindings,
+            return_expressions,
+        });
     }
 
-    Ok(rows)
+    if row.is_complete {
+        CallTargetsRow::Complete {
+            call: row.call_id,
+            targets: target_refs,
+            resolved_targets,
+            return_target,
+            evidence: row.evidence,
+        }
+    } else {
+        CallTargetsRow::Incomplete {
+            call: row.call_id,
+            targets: target_refs,
+            resolved_targets,
+            return_target,
+            evidence: row.evidence,
+            gaps: row.gaps,
+        }
+    }
 }
 
 #[expect(
@@ -865,8 +988,13 @@ pub fn run_callers_of(
             let caller_declaration = site
                 .caller_decl
                 .map(|(fn_node, sym)| snapshot.alloc_declaration(project_id, fn_node, sym));
-            let parameter_bindings =
-                alloc_materialized_bindings(snapshot, project_id, site.parameter_bindings);
+            let parameter_bindings = alloc_materialized_bindings(
+                snapshot,
+                project_id,
+                &[],
+                &[],
+                site.parameter_bindings,
+            );
 
             calls.push(call_ref.clone());
             call_sites.push(DirectCallInfoPayload {

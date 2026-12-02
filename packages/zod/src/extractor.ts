@@ -223,7 +223,6 @@ type KnownFieldSide = {
 };
 
 type UnknownFieldSide = {
-  readonly unknownNullability?: boolean;
   readonly resolved: false;
   readonly gap: Gap;
   readonly evidence: readonly Evidence[];
@@ -356,6 +355,42 @@ function isZodRootReceiver(
     );
   }
   return false;
+}
+
+/** Zod 3 also accepts coercion through the string constructor options. */
+function mayCoerceString(
+  tree: AstTree,
+  receiver: AstNode | undefined,
+  options: AstNode | undefined,
+): boolean {
+  const root = unwrapExpression(tree, receiver);
+  if (
+    root?.kind === "PropertyAccessExpression" &&
+    resolveChild(tree, root.name)?.text === "coerce"
+  ) {
+    return true;
+  }
+  const argument = unwrapExpression(tree, options);
+  if (argument === undefined || argument.kind === "StringLiteral") return false;
+  if (argument.kind !== "ObjectLiteralExpression") return true;
+  return argument.children.some((property) => {
+    if (property.kind === "SpreadAssignment") return true;
+    const name = readStaticPropertyName(
+      resolveChild(tree, property.name) ?? property.children[0],
+    );
+    if (name === undefined || name === "coerce") {
+      return (
+        unwrapExpression(tree, resolveChild(tree, property.initializer))
+          ?.text !== "false"
+      );
+    }
+    return false;
+  });
+}
+
+function isDeclaredScalar(typeText: string): boolean {
+  const inner = typeText.replace(/^(?:z\.)?ZodOptional<(.+)>$/, "$1");
+  return /^(?:z\.)?Zod(?:String|Number|Boolean|BigInt|Date)$/.test(inner);
 }
 
 function isZodTypeText(typeText: string): boolean {
@@ -1014,7 +1049,14 @@ class ZodProjectEvaluator {
           (await this.zodMethodDeclaration(calleeNode))?.location?.file
             .replaceAll("\\", "/")
             .includes("/zod/v4/");
-        const applyOptional = (side: FieldSide | undefined): FieldSide => {
+        const provesNullishInput =
+          acceptsNull &&
+          inner?.input.resolved === false &&
+          (await this.zodMethodDeclaration(calleeNode)) !== null;
+        const applyOptional = (
+          side: FieldSide | undefined,
+          input: boolean,
+        ): FieldSide => {
           if (side?.resolved) {
             return {
               ...side,
@@ -1024,7 +1066,8 @@ class ZodProjectEvaluator {
               evidence: fieldEvidence,
             };
           }
-          if (side?.unknownNullability && !acceptsNull) return side;
+          // Nullish input explicitly accepts both missing and null. Output still depends on the inner parser.
+          if (side !== undefined && !(input && provesNullishInput)) return side;
           return {
             resolved: true,
             requirement: "optional",
@@ -1037,8 +1080,8 @@ class ZodProjectEvaluator {
         };
         return {
           name: fieldName,
-          input: applyOptional(inner?.input),
-          output: applyOptional(inner?.output),
+          input: applyOptional(inner?.input, true),
+          output: applyOptional(inner?.output, false),
         };
       }
 
@@ -1096,6 +1139,23 @@ class ZodProjectEvaluator {
                 visited,
               )
             : undefined;
+        // An opaque factory can still declare a built-in optional scalar. A literal
+        // default then supplies presence without introducing null into that scalar.
+        const declaredScalar =
+          inner !== undefined &&
+          (!inner.input.resolved || !inner.output.resolved) &&
+          receiverNode !== undefined &&
+          args[0] !== undefined &&
+          [
+            "StringLiteral",
+            "NumericLiteral",
+            "TrueKeyword",
+            "FalseKeyword",
+          ].includes(args[0].kind) &&
+          (await this.zodMethodDeclaration(calleeNode))?.location?.file
+            .replaceAll("\\", "/")
+            .includes("/zod/v4/") &&
+          isDeclaredScalar(await this.getTypeText(receiverNode.ref));
         const applyDefault = (side: FieldSide | undefined): FieldSide =>
           side !== undefined && side.resolved
             ? {
@@ -1104,7 +1164,7 @@ class ZodProjectEvaluator {
                 fromDefault: true,
                 evidence: fieldEvidence,
               }
-            : side?.unknownNullability
+            : side !== undefined && !declaredScalar
               ? side
               : {
                   resolved: true,
@@ -1134,6 +1194,7 @@ class ZodProjectEvaluator {
               )
             : undefined;
         const applyRequired = (side: FieldSide | undefined): FieldSide => {
+          if (side && !side.resolved) return side;
           if (side !== undefined && side.resolved) {
             return {
               ...side,
@@ -1178,7 +1239,6 @@ class ZodProjectEvaluator {
         ) {
           const unknown: UnknownFieldSide = {
             resolved: false,
-            unknownNullability: true,
             gap: {
               kind: "unresolved-schema-field",
               message: `The ${methodName} callback determines the behavior of field "${fieldName}"`,
@@ -1275,12 +1335,10 @@ class ZodProjectEvaluator {
         // String coercion accepts null and can also turn an omitted field into a string.
         if (
           methodName === "string" &&
-          receiverNode?.kind === "PropertyAccessExpression" &&
-          resolveChild(tree, receiverNode.name)?.text === "coerce"
+          mayCoerceString(tree, receiverNode, args[0])
         ) {
           const unknown: UnknownFieldSide = {
             resolved: false,
-            unknownNullability: true,
             gap: {
               kind: "unresolved-schema-field",
               message: `String coercion determines the accepted input for field "${fieldName}"`,

@@ -5147,6 +5147,7 @@ mod tests {
                 };
             }
             ImplementationFact::Resolved(ResolvedImplementationFact {
+                source_projects: Vec::new(),
                 file: "test.ts".to_string(),
                 location: self
                     .locations

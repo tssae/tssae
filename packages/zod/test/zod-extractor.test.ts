@@ -266,16 +266,24 @@ void describe("@tssae/zod", () => {
     const network = { address: "127.0.0.1", network: "10.0.0.0/8" };
     assert.equal(parseLegacy({ address: network.address }).success, false);
     assert.equal(parseLegacy({ network: network.network }).success, false);
-    assert.deepEqual(parseLegacy({ ...network, legacy: null }).data, {
-      ...network,
-      legacy: "null",
-    });
+    assert.deepEqual(
+      parseLegacy({ ...network, optionCoerce: null, legacy: null }).data,
+      {
+        ...network,
+        optionCoerce: "null",
+        legacy: "null",
+      },
+    );
     assert.deepEqual(parseLegacy(network).data, {
       ...network,
+      optionCoerce: "undefined",
       legacy: "undefined",
     });
     const values = {
       known: " x ",
+      nonoptionalTransform: "x",
+      customOptional: null,
+      parensCoerce: null,
       transformed: "x",
       wrapped: "x",
       fallback: "x",
@@ -286,6 +294,10 @@ void describe("@tssae/zod", () => {
     };
     assert.deepEqual(parseMixed(values).data, {
       known: "x",
+      customOptional: null,
+      nonoptionalTransform: null,
+      nullishTransform: null,
+      parensCoerce: "null",
       custom: "custom",
       transformed: null,
       wrapped: null,
@@ -296,6 +308,12 @@ void describe("@tssae/zod", () => {
       label: "null",
       narrowed: "x",
     });
+    for (const input of [null, "x"]) {
+      const parsed = parseMixed({ ...values, nullishTransform: input });
+      assert.ok(parsed.success);
+      assert.ok(Object.hasOwn(parsed.data, "nullishTransform"));
+      assert.equal(parsed.data.nullishTransform, null);
+    }
     assert.equal(parseMixed({ ...values, narrowed: null }).success, false);
     await withZodHost(
       "domain-libraries/zod-string-methods",
@@ -317,6 +335,7 @@ void describe("@tssae/zod", () => {
               assert.equal(row.fields.address?.requirement, "required");
               assert.equal(row.fields.network?.requirement, "required");
               assert.equal(row.fields.legacy, undefined);
+              assert.equal(row.fields.optionCoerce, undefined);
               assert.equal(row.gaps[0]?.at?.file, "src/legacy.ts");
             }
           }
@@ -329,7 +348,11 @@ void describe("@tssae/zod", () => {
           assert.equal(inputs.length, 2);
           assert.equal(outputs.length, 2);
           for (const row of inputs)
-            assert.deepEqual(row.requiredFields, ["known", "transformed"]);
+            assert.deepEqual(row.requiredFields, [
+              "known",
+              "nonoptionalTransform",
+              "transformed",
+            ]);
           for (const row of outputs)
             assert.deepEqual(row.presentFields, ["known"]);
           for (const row of [...inputs, ...outputs]) {
@@ -347,21 +370,27 @@ void describe("@tssae/zod", () => {
                 ? [
                     "coerced",
                     "custom",
+                    "customOptional",
                     "dynamic",
                     "fallback",
                     "label",
                     "narrowed",
+                    "nonoptionalTransform",
+                    "nullishTransform",
                     "overwritten",
+                    "parensCoerce",
                     "transformed",
                     "wrapped",
                   ]
                 : [
                     "coerced",
                     "custom",
+                    "customOptional",
                     "dynamic",
                     "label",
                     "narrowed",
                     "overwritten",
+                    "parensCoerce",
                   ],
             );
           }

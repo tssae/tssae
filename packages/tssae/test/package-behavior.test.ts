@@ -34,6 +34,210 @@ async function buildTsProject(
 }
 
 void describe("tssae first-party implementation resolution", () => {
+  for (const disableSourceOfProjectReferenceRedirect of [false, true]) {
+    const mapping = disableSourceOfProjectReferenceRedirect
+      ? "declaration map"
+      : "source redirect";
+    void it(`follows implementation imports in the referenced project's context through a ${mapping}`, async () => {
+      const compilerOptions = {
+        target: "ES2022",
+        module: "NodeNext",
+        moduleResolution: "NodeNext",
+        strict: true,
+      };
+      const entry = "packages/b/src/index.ts";
+      const helper = "packages/b/src/cleanup.ts";
+      const rootDecl = "node_modules/monitor/root.d.ts";
+      const subDecl = "node_modules/monitor/sub.d.ts";
+      await withTempHost(
+        {
+          files: {
+            "package.json": JSON.stringify({ private: true, type: "module" }),
+            "packages/b/package.json": JSON.stringify({
+              name: "@ws/b",
+              type: "module",
+              exports: "./dist/index.d.ts",
+            }),
+            "packages/b/tsconfig.json": JSON.stringify({
+              compilerOptions: {
+                ...compilerOptions,
+                declarationMap: true,
+                composite: true,
+                rootDir: "src",
+                outDir: "dist",
+                paths: { "@internal/cleanup": ["./src/cleanup.ts"] },
+                customConditions: ["monitor-types"],
+              },
+              include: ["src"],
+            }),
+            [entry]: [
+              'import { clean } from "@internal/cleanup";',
+              'import { monitor } from "monitor";',
+              'import { trace } from "monitor/sub";',
+              "export function run() {",
+              "  clean();",
+              "  monitor(() => {});",
+              "  trace(() => {});",
+              "}",
+            ].join("\n"),
+            [helper]: [
+              "class Resource { dispose() {} }",
+              "export function clean() {",
+              "  const resource = new Resource();",
+              "  resource.dispose();",
+              "}",
+            ].join("\n"),
+            "node_modules/monitor/package.json": JSON.stringify({
+              name: "monitor",
+              type: "module",
+              exports: {
+                ".": { "monitor-types": "./root.d.ts" },
+                "./sub": { "monitor-types": "./sub.d.ts" },
+              },
+            }),
+            [rootDecl]:
+              "export declare function monitor(cb: () => void): void;",
+            [subDecl]: "export declare function trace(cb: () => void): void;",
+            "packages/a/tsconfig.json": JSON.stringify({
+              compilerOptions: {
+                ...compilerOptions,
+                disableSourceOfProjectReferenceRedirect,
+              },
+              references: [{ path: "../b" }],
+              files: ["app.ts"],
+            }),
+            "packages/a/app.ts":
+              'import { run } from "@ws/b";\nexport function app() { run(); }',
+          },
+          setup: async (host) => {
+            await buildTsProject(host.rootDir, "packages/b/tsconfig.json");
+            linkNodeModulesPackage(
+              host.rootDir,
+              "@ws/b",
+              host.resolvePath("packages/b"),
+            );
+          },
+        },
+        async (host) => {
+          const session = await openProject({
+            cwd: host.rootDir,
+            tsconfig: "packages/a/tsconfig.json",
+            summaries: {
+              packs: [
+                defineSummaries({
+                  id: "resource-cleanup",
+                  entries: [
+                    {
+                      match: {
+                        module: helper,
+                        memberPath: ["Resource", "prototype", "dispose"],
+                      },
+                      effects: {
+                        completeness: "complete",
+                        resourceOps: [
+                          { kind: "disposes-target", target: "receiver" },
+                        ],
+                      },
+                    },
+                  ],
+                }),
+              ],
+            },
+          });
+          try {
+            const b = session.project("packages/b/tsconfig.json");
+            const dependencies = await b.moduleDependencies({ files: [entry] });
+            assert.deepEqual(
+              dependencies.map((d) => [
+                d.specifier,
+                d.status,
+                d.status === "resolved" ? d.targetFile : d.declarationFile,
+              ]),
+              [
+                ["@internal/cleanup", "resolved", helper],
+                ["monitor", "external", rootDecl],
+                ["monitor/sub", "external", subDecl],
+              ],
+            );
+            const bCalls = await b.findSyntax({
+              files: [entry],
+              kinds: ["CallExpression"],
+            });
+            const refs = bCalls.map((c) => c.ref);
+            const declarations = await b.resolveDeclarations(refs, {
+              select: { location: true },
+            });
+            assert.deepEqual(
+              declarations.map((d) => d.location?.file),
+              [helper, rootDecl, subDecl],
+            );
+            const impls = await b.resolveImplementations(refs);
+            assert.deepEqual(
+              impls.map((i) => [
+                i.status,
+                i.status === "resolved"
+                  ? i.implementation.file
+                  : i.declarationFile,
+              ]),
+              [
+                ["resolved", helper],
+                ["external", rootDecl],
+                ["external", subDecl],
+              ],
+            );
+            assert.deepEqual(
+              impls.map((result) => result.evidence[0]?.at?.file),
+              [helper, rootDecl, subDecl],
+            );
+            const a = session.project("packages/a/tsconfig.json");
+            const [call] = await a.findSyntax({
+              files: ["packages/a/app.ts"],
+              kinds: ["CallExpression"],
+            });
+            assert.ok(call);
+            const [implementation] = await a.resolveImplementations([call.ref]);
+            assert.equal(implementation?.status, "resolved");
+            assert.equal(implementation.implementation.file, entry);
+            assert.equal(
+              implementation.implementation.resolutionSource,
+              disableSourceOfProjectReferenceRedirect
+                ? "declaration-map"
+                : "project-reference",
+            );
+            const [cleanup] = await a.instanceCleanup({ scopes: [call.ref] });
+            assert.ok(cleanup);
+            const [resolved] = await a.syntaxOf(cleanup.resolvedFunctions, {
+              select: { location: true },
+            });
+            assert.equal(resolved?.location?.file, entry);
+            assert.deepEqual(
+              cleanup.gaps
+                .toSorted(
+                  (left, right) => (left.at?.line ?? 0) - (right.at?.line ?? 0),
+                )
+                .map((gap) => [gap.at?.file, gap.at?.line, gap.kind]),
+              [
+                [entry, 6, "missing-behavior-summary"],
+                [entry, 7, "missing-behavior-summary"],
+              ],
+            );
+            assert.deepEqual(
+              cleanup.disposedInstances.map((s) => [
+                s.location.file,
+                s.location.line,
+                s.viaCallLocation?.file,
+                s.viaCallLocation?.line,
+              ]),
+              [[helper, 4, entry, 5]],
+            );
+          } finally {
+            await session.close();
+          }
+        },
+      );
+    });
+  }
+
   void it("resolves first-party implementations and module entries through project references, custom conditions, and declaration maps", async () => {
     await withTempHost(
       {

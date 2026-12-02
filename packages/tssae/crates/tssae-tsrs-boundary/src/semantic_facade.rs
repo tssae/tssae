@@ -900,6 +900,7 @@ pub struct SemanticModelBridge<'a> {
     cwd: &'a str,
     program: &'static Program,
     workspace_programs: Cow<'a, [&'static Program]>,
+    source_programs: RefCell<FxHashMap<P<SourceFile>, &'static Program>>,
     checker: RefCell<&'a mut CheckerHandle>,
     syntax: RefCell<SyntaxCatalogBridge>,
     file_index: Option<(&'a FileSyntaxIndex, FileId)>,
@@ -915,7 +916,7 @@ pub struct SemanticModelBridge<'a> {
     signature_ids: RefCell<FxHashMap<P<Signature>, SignatureId>>,
     decl_summary_cache: RefCell<FxHashMap<SyntaxId, Option<DeclarationSummaryData>>>,
     symbol_at_syntax_cache: RefCell<FxHashMap<SyntaxId, Option<SymbolId>>>,
-    impl_cache: RefCell<FxHashMap<(SyntaxId, bool), ImplementationFact>>,
+    impl_cache: RefCell<FxHashMap<(SyntaxId, bool, *const Program), ImplementationFact>>,
 }
 
 impl<'a> SemanticModelBridge<'a> {
@@ -925,6 +926,7 @@ impl<'a> SemanticModelBridge<'a> {
             cwd,
             program,
             workspace_programs: Cow::Borrowed(&[]),
+            source_programs: RefCell::default(),
             checker: RefCell::new(checker),
             syntax: RefCell::new(SyntaxCatalogBridge::new(cwd)),
             file_index: None,
@@ -1002,6 +1004,7 @@ impl<'a> SemanticModelBridge<'a> {
             cwd,
             program,
             workspace_programs,
+            source_programs: RefCell::default(),
             checker: RefCell::new(checker),
             syntax: RefCell::new(SyntaxCatalogBridge::new(cwd)),
             file_index: None,
@@ -1054,7 +1057,72 @@ impl<'a> SemanticModelBridge<'a> {
         self.file_indices.as_ref()?.borrow().get(&file_id).cloned()
     }
 
-    /// Lowers `scope_node` using this bridge's checker and cached file syntax index.
+    /// Carries the caller's project into a followed body, switching to its owning
+    /// project when a reference or a declaration map crosses a compiler boundary.
+    fn implementation_program(
+        &self,
+        caller: &'static Program,
+        sf: P<SourceFile>,
+    ) -> &'static Program {
+        let owns_source = |p: &Program| {
+            p.get_source_file_by_path(sf.path())
+                .is_some_and(|file| is_project_source_file(p, file))
+        };
+        if self.workspace_programs.is_empty() || owns_source(caller) {
+            return caller;
+        }
+        let mut owners = self
+            .workspace_programs
+            .iter()
+            .copied()
+            .filter(|&p| owns_source(p));
+        let Some(first) = owners.next() else {
+            return caller;
+        };
+        let Some(second) = owners.next() else {
+            return first;
+        };
+        let config = caller.command_line();
+        let mut referenced = [first, second].into_iter().chain(owners).filter(|p| {
+            config
+                .resolved_project_reference_paths()
+                .iter()
+                .any(|path| path == p.command_line().config_name())
+        });
+        referenced
+            .next()
+            .filter(|_| referenced.next().is_none())
+            .unwrap_or(caller)
+    }
+
+    fn program_for_node(&self, node: P<Node>) -> &'static Program {
+        let Some(sf) = get_source_file_of_node(node) else {
+            return self.program;
+        };
+        if self.workspace_programs.is_empty() {
+            return self.program;
+        }
+        self.source_programs
+            .borrow_mut()
+            .entry(sf)
+            .or_insert_with(|| self.implementation_program(self.program, sf))
+    }
+
+    fn with_node_checker<R>(
+        &self,
+        node: P<Node>,
+        f: impl FnOnce(&'static Program, &mut CheckerHandle) -> R,
+    ) -> R {
+        let program = self.program_for_node(node);
+        if std::ptr::eq(program, self.program) {
+            f(program, &mut self.checker.borrow_mut())
+        } else {
+            crate::boundary::BoundaryProgram(program)
+                .with_type_checker(|checker| f(program, checker.0))
+        }
+    }
+
+    /// Lowers a scope with its implementation project's checker and cached file syntax index.
     ///
     /// # Errors
     /// Returns a [`GapItem`] if `scope_node` has no source file or fails IR lowering.
@@ -1071,30 +1139,31 @@ impl<'a> SemanticModelBridge<'a> {
             )
         })?;
         let file_index = self.ensure_source_file_index(sf).map(|(_, idx)| idx);
-        let mut checker = self.checker.borrow_mut();
-        if matches!(
-            scope_node.kind(),
-            Kind::ClassDeclaration | Kind::ClassExpression
-        ) {
-            return crate::ir_lower::lower_class_default_constructor_to_ir(
+        self.with_node_checker(scope_node, |program, checker| {
+            if matches!(
+                scope_node.kind(),
+                Kind::ClassDeclaration | Kind::ClassExpression
+            ) {
+                return crate::ir_lower::lower_class_default_constructor_to_ir(
+                    self.cwd,
+                    program,
+                    checker,
+                    scope_node,
+                    local_scope,
+                    file_index.as_deref(),
+                )
+                .map(|ls| ls.ir);
+            }
+            crate::ir_lower::lower_scope_to_ir_with_index(
                 self.cwd,
-                self.program,
-                &mut checker,
+                program,
+                checker,
                 scope_node,
                 local_scope,
                 file_index.as_deref(),
             )
-            .map(|ls| ls.ir);
-        }
-        crate::ir_lower::lower_scope_to_ir_with_index(
-            self.cwd,
-            self.program,
-            &mut checker,
-            scope_node,
-            local_scope,
-            file_index.as_deref(),
-        )
-        .map(|ls| ls.ir)
+            .map(|ls| ls.ir)
+        })
     }
 
     fn ensure_file_index_for_sf(&self, sf: P<SourceFile>) -> Option<FileId> {
@@ -1498,17 +1567,15 @@ impl SyntaxCatalog for SemanticModelBridge<'_> {
 impl SemanticModelBridge<'_> {
     fn try_resolve_current_project_bodied_impl(
         &self,
+        program: &'static Program,
         target_node: P<Node>,
         decl_syntax: SyntaxId,
         sym: Option<P<Symbol>>,
     ) -> Option<ImplementationFact> {
         let decl_sf = get_source_file_of_node(target_node)?;
-        if !is_project_source_file(self.program, decl_sf)
-            || decl_sf.is_declaration_file()
-            || self.program.is_source_file_from_external_library(decl_sf)
-            || self
-                .program
-                .is_source_from_project_reference(decl_sf.path())
+        if decl_sf.is_declaration_file()
+            || program.get_source_file_by_path(decl_sf.path()).is_none()
+            || !is_project_source_file(program, decl_sf)
         {
             return None;
         }
@@ -1546,10 +1613,15 @@ impl SemanticModelBridge<'_> {
 
     fn convert_facade_impl_outcome(
         &self,
+        caller: &'static Program,
         outcome: FacadeImplementationOutcome,
     ) -> ImplementationFact {
         match outcome {
             FacadeImplementationOutcome::Resolved(target) => {
+                if let Some(sf) = get_source_file_of_node(target.declaration_node) {
+                    let owner = self.implementation_program(caller, sf);
+                    self.source_programs.borrow_mut().insert(sf, owner);
+                }
                 let Some(declaration_syntax) = self.intern_syntax(target.declaration_node) else {
                     return ImplementationFact::External {
                         package_name: target.package_name,
@@ -1613,10 +1685,11 @@ impl SemanticModel for SemanticModelBridge<'_> {
             return *cached;
         }
         let result = self.node_for_syntax(syntax).and_then(|node| {
-            let mut checker = self.checker.borrow_mut();
-            let resolved = resolve_symbol_for_node(&mut checker, node).symbol;
-            drop(checker);
-            resolved.map(|sym| self.intern_symbol(sym))
+            self.with_node_checker(node, |_, checker| {
+                resolve_symbol_for_node(checker, node)
+                    .symbol
+                    .map(|sym| self.intern_symbol(sym))
+            })
         });
         self.symbol_at_syntax_cache
             .borrow_mut()
@@ -1660,12 +1733,8 @@ impl SemanticModel for SemanticModelBridge<'_> {
             return cached.clone();
         }
         let result = self.node_for_syntax(syntax).and_then(|node| {
-            let resolved = {
-                let mut checker = self.checker.borrow_mut();
-                let resolved = resolve_symbol_for_node(&mut checker, node);
-                drop(checker);
-                resolved
-            };
+            let resolved =
+                self.with_node_checker(node, |_, checker| resolve_symbol_for_node(checker, node));
             resolved.primary_decl.as_ref()?;
             Some(self.summarize_decl(resolved.primary_decl, resolved.symbol))
         });
@@ -1713,7 +1782,8 @@ impl SemanticModel for SemanticModelBridge<'_> {
         let Some(node) = self.node_for_syntax(syntax) else {
             return false;
         };
-        get_source_file_of_node(node).is_some_and(|sf| !is_project_source_file(self.program, sf))
+        get_source_file_of_node(node)
+            .is_some_and(|sf| !is_project_source_file(self.program_for_node(node), sf))
     }
 
     fn member_target_hierarchy(
@@ -1866,11 +1936,6 @@ impl SemanticModel for SemanticModelBridge<'_> {
         decl_or_node_syntax: SyntaxId,
         call_site_syntax: Option<SyntaxId>,
     ) -> ImplementationFact {
-        let same_as_call = call_site_syntax == Some(decl_or_node_syntax);
-        let cache_key = (decl_or_node_syntax, same_as_call);
-        if let Some(cached) = self.impl_cache.borrow().get(&cache_key) {
-            return cached.clone();
-        }
         let fallback_node = self.node_for_syntax(decl_or_node_syntax);
         let call_node = call_site_syntax.and_then(|s| self.node_for_syntax(s));
         let Some(target_node) = fallback_node else {
@@ -1881,53 +1946,64 @@ impl SemanticModel for SemanticModelBridge<'_> {
             };
         };
 
-        let sym = {
-            let mut checker = self.checker.borrow_mut();
-            resolve_symbol_for_node(&mut checker, target_node).symbol
-        };
-        let input = if let Some(cn) = call_node
-            && matches!(cn.kind(), Kind::CallExpression | Kind::NewExpression)
-            && target_node == cn
-        {
-            FacadeImplementationInput::Node(cn)
-        } else {
-            if let Some(fact) =
-                self.try_resolve_current_project_bodied_impl(target_node, decl_or_node_syntax, sym)
-            {
-                self.impl_cache.borrow_mut().insert(cache_key, fact.clone());
-                return fact;
-            }
-            FacadeImplementationInput::Declaration(target_node, sym)
-        };
+        let context = call_node.unwrap_or(target_node);
+        let caller = self.program_for_node(context);
+        let cache_key = (
+            decl_or_node_syntax,
+            call_node == Some(target_node),
+            std::ptr::from_ref(caller),
+        );
+        if let Some(cached) = self.impl_cache.borrow().get(&cache_key) {
+            return cached.clone();
+        }
 
-        let mut owned_cache = None;
-        let sm_cache = self
-            .sourcemap_cache
-            .unwrap_or_else(|| owned_cache.get_or_insert_with(SourceMapCache::default));
-
-        let outcome = {
-            let mut checker = self.checker.borrow_mut();
-            let mut facade = SemanticFacade::new(self.cwd, self.program, &mut checker);
-            facade.resolve_implementation(input, &self.workspace_programs, sm_cache)
-        };
-
-        let fact = self.convert_facade_impl_outcome(outcome);
+        let fact = self.with_node_checker(context, |program, checker| {
+            let sym = resolve_symbol_for_node(checker, target_node).symbol;
+            let input = if call_node == Some(target_node)
+                && matches!(
+                    target_node.kind(),
+                    Kind::CallExpression | Kind::NewExpression
+                ) {
+                FacadeImplementationInput::Node(target_node)
+            } else {
+                if let Some(fact) = self.try_resolve_current_project_bodied_impl(
+                    program,
+                    target_node,
+                    decl_or_node_syntax,
+                    sym,
+                ) {
+                    return fact;
+                }
+                FacadeImplementationInput::Declaration(target_node, sym)
+            };
+            let mut owned_cache = None;
+            let sm_cache = self
+                .sourcemap_cache
+                .unwrap_or_else(|| owned_cache.get_or_insert_with(SourceMapCache::default));
+            let mut facade = SemanticFacade::new(self.cwd, program, checker);
+            self.convert_facade_impl_outcome(
+                program,
+                facade.resolve_implementation(input, &self.workspace_programs, sm_cache),
+            )
+        });
         self.impl_cache.borrow_mut().insert(cache_key, fact.clone());
         fact
     }
 
     fn check_call_missing_package_gap(&self, call_syntax: SyntaxId) -> Option<GapItem> {
         let node = self.node_for_syntax(call_syntax)?;
-        let mut checker = self.checker.borrow_mut();
-        let mut facade = SemanticFacade::new(self.cwd, self.program, &mut checker);
-        facade.check_call_missing_package_gap(node)
+        self.with_node_checker(node, |program, checker| {
+            let mut facade = SemanticFacade::new(self.cwd, program, checker);
+            facade.check_call_missing_package_gap(node)
+        })
     }
 
     fn declaration_identity(&self, syntax: SyntaxId) -> Option<tssae_common::DeclarationIdentity> {
         let node = self.node_for_syntax(syntax)?;
-        let mut checker = self.checker.borrow_mut();
-        let mut facade = SemanticFacade::new(self.cwd, self.program, &mut checker);
-        facade.extract_declaration_identity(node)
+        self.with_node_checker(node, |program, checker| {
+            let mut facade = SemanticFacade::new(self.cwd, program, checker);
+            facade.extract_declaration_identity(node)
+        })
     }
 
     fn syntax_scope_info(&self, syntax: SyntaxId) -> Option<SyntaxScopeInfo> {

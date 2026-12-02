@@ -1,5 +1,12 @@
 # tssae
 
+## 0.2.2
+
+### Patch Changes
+
+- Add an optional `documentation` field to declaration and signature projections. It returns TSDoc and JSDoc blocks with descriptions, tags, and source ranges for the selected declaration or overload.
+- Accept `DeclarationRef` in `resolveDeclarations` so callers can project the exact declaration they already reference.
+
 ## 0.2.1
 
 ### Patch Changes

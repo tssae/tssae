@@ -1,6 +1,6 @@
 {
   "name": "tssae",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "TypeScript and JavaScript static analysis engine with typed Node query API and bundled native binary.",
   "license": "MIT",
   "repository": {

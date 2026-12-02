@@ -899,7 +899,11 @@ pub fn run_instance_cleanup(
     let mut scope_inputs = Vec::with_capacity(scopes.len());
     for handle_id in scopes {
         let (node, _) = resolve_target_node_and_symbol(snapshot, project_id, handle_id)?;
-        scope_inputs.push((handle_id.clone(), node));
+        scope_inputs.push((
+            handle_id.clone(),
+            node,
+            snapshot.handles[handle_id].source_projects.clone(),
+        ));
     }
 
     let mut target_inputs = Vec::with_capacity(targets.len());
@@ -928,9 +932,11 @@ pub fn run_instance_cleanup(
 
         let scope_specs: Vec<CleanupScopeSpec> = scope_inputs
             .iter()
-            .map(|(_, node)| CleanupScopeSpec {
-                syntax: env.semantic.intern_syntax(*node).unwrap_or_else(|| {
-                    SyntaxId::from_parts(FileId(u32::MAX), LocalSyntaxId(u32::MAX))
+            .map(|(_, node, origins)| CleanupScopeSpec {
+                syntax: env.semantic.intern_source_scope(*node, origins).map(|s| {
+                    s.unwrap_or_else(|| {
+                        SyntaxId::from_parts(FileId(u32::MAX), LocalSyntaxId(u32::MAX))
+                    })
                 }),
             })
             .collect();
@@ -977,7 +983,7 @@ pub fn run_instance_cleanup(
 
         let extra_field_files: FxHashSet<FileId> = scope_specs
             .iter()
-            .map(|s| s.syntax.file_id())
+            .filter_map(|s| s.syntax.as_ref().ok().map(|s| s.file_id()))
             .chain(
                 target_specs
                     .iter()
@@ -1018,7 +1024,7 @@ pub fn run_instance_cleanup(
         let mat_scopes = scope_inputs
             .into_iter()
             .zip(batch.results)
-            .map(|((scope_handle, scope_node), scope_res)| {
+            .map(|((scope_handle, scope_node, _), scope_res)| {
                 let target_results = target_inputs
                     .iter()
                     .zip(scope_res.target_results)

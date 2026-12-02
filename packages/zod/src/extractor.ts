@@ -117,8 +117,10 @@ const STRING_METHODS = new Set([
   "base64url",
   "xid",
   "ksuid",
+  "ip",
   "ipv4",
   "ipv6",
+  "cidr",
   "cidrv4",
   "cidrv6",
   "e164",
@@ -221,6 +223,7 @@ type KnownFieldSide = {
 };
 
 type UnknownFieldSide = {
+  readonly unknownNullability?: boolean;
   readonly resolved: false;
   readonly gap: Gap;
   readonly evidence: readonly Evidence[];
@@ -936,24 +939,18 @@ class ZodProjectEvaluator {
     }
     const packageFile = declaration.location?.file
       .replaceAll("\\", "/")
-      .split("/node_modules/")
+      .split(/(?:^|\/)node_modules\//)
+      .slice(1)
       .at(-1);
     return packageFile?.startsWith("zod/") ? declaration : null;
   }
 
-  async preservesStringPresence(
-    callee: AstNode | undefined,
-    receiver: AstNode,
-  ): Promise<boolean> {
+  async preservesStringPresence(callee: AstNode | undefined): Promise<boolean> {
     const declaration = await this.zodMethodDeclaration(callee);
-    if (
-      declaration?.containerName !== "_ZodString" &&
-      declaration?.containerName !== "ZodString"
-    ) {
-      return false;
-    }
-    // Coercion can accept null before the string check runs.
-    return !(await this.getTypeText(receiver.ref)).includes("ZodCoercedString");
+    return (
+      declaration?.containerName === "_ZodString" ||
+      declaration?.containerName === "ZodString"
+    );
   }
 
   async evaluateFieldExpression(
@@ -992,7 +989,11 @@ class ZodProjectEvaluator {
         .filter((n): n is AstNode => n !== undefined);
 
       // Modifiers chained onto an existing field schema
-      if (methodName === "optional" || methodName === "exactOptional") {
+      if (
+        methodName === "optional" ||
+        methodName === "exactOptional" ||
+        methodName === "nullish"
+      ) {
         const inner =
           receiverNode !== undefined
             ? await this.evaluateFieldExpression(
@@ -1003,34 +1004,41 @@ class ZodProjectEvaluator {
                 visited,
               )
             : undefined;
-        // Zod 4 runs an inner default even when the optional field is omitted.
-        if (
+        const acceptsNull = methodName === "nullish";
+        // Zod 4 runs an inner default even when an optional or nullish field is omitted.
+        const preservesDefault =
           inner?.input.resolved &&
           inner.input.requirement === "defaulted" &&
           inner.output.resolved &&
           inner.output.requirement === "defaulted" &&
           (await this.zodMethodDeclaration(calleeNode))?.location?.file
             .replaceAll("\\", "/")
-            .includes("/zod/v4/")
-        ) {
-          return inner;
-        }
-        const applyOpt = (side: FieldSide | undefined): KnownFieldSide =>
-          side !== undefined && side.resolved
-            ? { ...side, requirement: "optional", evidence: fieldEvidence }
-            : {
-                resolved: true,
-                requirement: "optional",
-                nullable: false,
-                fromDefault: false,
-                explicitNullability: false,
-                dynamicGaps: [],
-                evidence: fieldEvidence,
-              };
+            .includes("/zod/v4/");
+        const applyOptional = (side: FieldSide | undefined): FieldSide => {
+          if (side?.resolved) {
+            return {
+              ...side,
+              requirement: preservesDefault ? "defaulted" : "optional",
+              nullable: acceptsNull || side.nullable,
+              explicitNullability: acceptsNull || side.explicitNullability,
+              evidence: fieldEvidence,
+            };
+          }
+          if (side?.unknownNullability && !acceptsNull) return side;
+          return {
+            resolved: true,
+            requirement: "optional",
+            nullable: acceptsNull,
+            fromDefault: false,
+            explicitNullability: acceptsNull,
+            dynamicGaps: [],
+            evidence: fieldEvidence,
+          };
+        };
         return {
           name: fieldName,
-          input: applyOpt(inner?.input),
-          output: applyOpt(inner?.output),
+          input: applyOptional(inner?.input),
+          output: applyOptional(inner?.output),
         };
       }
 
@@ -1073,42 +1081,6 @@ class ZodProjectEvaluator {
         };
       }
 
-      if (methodName === "nullish") {
-        const inner =
-          receiverNode !== undefined
-            ? await this.evaluateFieldExpression(
-                tree,
-                receiverNode,
-                fieldName,
-                fieldLocation,
-                visited,
-              )
-            : undefined;
-        const applyNullish = (side: FieldSide | undefined): KnownFieldSide =>
-          side !== undefined && side.resolved
-            ? {
-                ...side,
-                requirement: "optional",
-                nullable: true,
-                explicitNullability: true,
-                evidence: fieldEvidence,
-              }
-            : {
-                resolved: true,
-                requirement: "optional",
-                nullable: true,
-                fromDefault: false,
-                explicitNullability: true,
-                dynamicGaps: [],
-                evidence: fieldEvidence,
-              };
-        return {
-          name: fieldName,
-          input: applyNullish(inner?.input),
-          output: applyNullish(inner?.output),
-        };
-      }
-
       if (
         methodName === "default" ||
         methodName === "prefault" ||
@@ -1124,7 +1096,7 @@ class ZodProjectEvaluator {
                 visited,
               )
             : undefined;
-        const applyDefault = (side: FieldSide | undefined): KnownFieldSide =>
+        const applyDefault = (side: FieldSide | undefined): FieldSide =>
           side !== undefined && side.resolved
             ? {
                 ...side,
@@ -1132,15 +1104,17 @@ class ZodProjectEvaluator {
                 fromDefault: true,
                 evidence: fieldEvidence,
               }
-            : {
-                resolved: true,
-                requirement: "defaulted",
-                nullable: false,
-                fromDefault: true,
-                explicitNullability: false,
-                dynamicGaps: [],
-                evidence: fieldEvidence,
-              };
+            : side?.unknownNullability
+              ? side
+              : {
+                  resolved: true,
+                  requirement: "defaulted",
+                  nullable: false,
+                  fromDefault: true,
+                  explicitNullability: false,
+                  dynamicGaps: [],
+                  evidence: fieldEvidence,
+                };
         return {
           name: fieldName,
           input: applyDefault(inner?.input),
@@ -1189,7 +1163,7 @@ class ZodProjectEvaluator {
         receiverNode !== undefined &&
         (TRANSPARENT_MODIFIER_METHODS.has(methodName) ||
           (STRING_METHODS.has(methodName) &&
-            (await this.preservesStringPresence(calleeNode, receiverNode))))
+            (await this.preservesStringPresence(calleeNode))))
       ) {
         const inner = await this.evaluateFieldExpression(
           tree,
@@ -1202,14 +1176,16 @@ class ZodProjectEvaluator {
           CALLBACK_METHODS.has(methodName) &&
           (await this.zodMethodDeclaration(calleeNode))
         ) {
-          const unknown = UNKNOWN_UNRESOLVED_SIDE(
-            {
+          const unknown: UnknownFieldSide = {
+            resolved: false,
+            unknownNullability: true,
+            gap: {
               kind: "unresolved-schema-field",
               message: `The ${methodName} callback determines the behavior of field "${fieldName}"`,
               at: fieldLocation,
             },
-            fieldEvidence,
-          );
+            evidence: fieldEvidence,
+          };
           // A refinement can reject null or an omitted value that the underlying schema accepts.
           const afterCheck = (side: FieldSide): FieldSide =>
             side.resolved && (side.nullable || side.requirement !== "required")
@@ -1296,6 +1272,24 @@ class ZodProjectEvaluator {
         KNOWN_ZOD_LEAF_CONSTRUCTORS.has(methodName) &&
         isZodRootReceiver(tree, receiverNode)
       ) {
+        // String coercion accepts null and can also turn an omitted field into a string.
+        if (
+          methodName === "string" &&
+          receiverNode?.kind === "PropertyAccessExpression" &&
+          resolveChild(tree, receiverNode.name)?.text === "coerce"
+        ) {
+          const unknown: UnknownFieldSide = {
+            resolved: false,
+            unknownNullability: true,
+            gap: {
+              kind: "unresolved-schema-field",
+              message: `String coercion determines the accepted input for field "${fieldName}"`,
+              at: fieldLocation,
+            },
+            evidence: fieldEvidence,
+          };
+          return { name: fieldName, input: unknown, output: unknown };
+        }
         const knownLeaf: KnownFieldSide = {
           resolved: true,
           requirement: "required",

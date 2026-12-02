@@ -129,6 +129,16 @@ impl BoundaryCfgScope {
 
 impl BoundaryNode {
     #[must_use]
+    pub fn in_program(self, program: BoundaryProgram) -> Option<Self> {
+        crate::impl_resolution::node_in_program(self.0, program.0).map(Self)
+    }
+
+    #[must_use]
+    pub fn relative_location(self, cwd: &str) -> Option<DiagnosticLocation> {
+        crate::syntax_view::node_location_relative(cwd, self.0)
+    }
+
+    #[must_use]
     pub fn source_file(self) -> Option<BoundarySourceFile> {
         get_source_file_of_node(self.0).map(BoundarySourceFile)
     }
@@ -271,6 +281,15 @@ impl BoundaryProgram {
 }
 
 impl FileSyntaxIndex {
+    /// The compiler source path also identifies bundled libraries and external declarations.
+    #[must_use]
+    pub fn belongs_to(&self, program: BoundaryProgram) -> bool {
+        self.local_to_node
+            .first()
+            .and_then(|&root| get_source_file_of_node(root))
+            .is_some_and(|sf| program.0.get_source_file_by_path(sf.path()) == Some(sf))
+    }
+
     #[must_use]
     pub fn boundary_syntax_id_for_node(&self, node: BoundaryNode) -> Option<SyntaxId> {
         self.syntax_id_for_node(node.0)
@@ -538,7 +557,22 @@ pub enum BoundaryDeclarationTarget {
     Declaration(BoundaryNode, Option<BoundarySymbol>),
 }
 
+impl BoundaryDeclarationTarget {
+    #[must_use]
+    pub fn in_program(self, program: BoundaryProgram) -> Option<Self> {
+        Some(match self {
+            Self::Node(n) => Self::Node(n.in_program(program)?),
+            Self::Declaration(n, _) => {
+                let local = n.in_program(program)?;
+                Self::Declaration(local, local.0.symbol().map(BoundarySymbol))
+            }
+            Self::Signature(_, _) => self,
+        })
+    }
+}
+
 /// Result of resolving a declaration target through [`BoundarySemanticFacade`].
+#[derive(Default)]
 pub struct BoundaryDeclarationResolution {
     pub primary_decl: Option<BoundaryNode>,
     pub all_decls: Vec<BoundaryNode>,
@@ -983,6 +1017,18 @@ impl<'a> BoundarySemanticBridge<'a> {
         local_scope: u32,
     ) -> Result<Arc<FunctionIr>, GapItem> {
         self.inner.lower_scope_to_ir(scope_node.0, local_scope)
+    }
+
+    /// Interns a mapped cleanup scope under its effective compiler project.
+    ///
+    /// # Errors
+    /// Returns a located gap when candidate projects resolve a used import differently.
+    pub fn intern_source_scope(
+        &self,
+        node: BoundaryNode,
+        origins: &[String],
+    ) -> Result<Option<SyntaxId>, GapItem> {
+        self.inner.intern_source_scope(node.0, origins)
     }
 
     #[must_use]

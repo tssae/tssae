@@ -299,8 +299,9 @@ pub enum HandleInternKey {
         node: BoundaryNode,
         source_projects: Vec<String>,
     },
-    Call(String, BoundaryNode),
+    Call(String, BoundaryNode, Vec<String>),
     Signature {
+        source_projects: Vec<String>,
         project_id: String,
         sig: BoundarySignature,
         call_node: Option<BoundaryNode>,
@@ -413,6 +414,11 @@ impl SnapshotState {
         }
         let source_projects = match &key {
             HandleInternKey::Syntax(_, _, projects)
+            | HandleInternKey::Call(_, _, projects)
+            | HandleInternKey::Signature {
+                source_projects: projects,
+                ..
+            }
             | HandleInternKey::Declaration {
                 source_projects: projects,
                 ..
@@ -483,10 +489,19 @@ impl SnapshotState {
     }
 
     pub fn alloc_call(&mut self, project_id: &str, node: BoundaryNode) -> String {
+        self.alloc_source_call(project_id, node, &[])
+    }
+
+    pub fn alloc_source_call(
+        &mut self,
+        project_id: &str,
+        node: BoundaryNode,
+        source_projects: &[String],
+    ) -> String {
         self.alloc_interned_handle(
             "cal",
             project_id,
-            HandleInternKey::Call(project_id.to_string(), node),
+            HandleInternKey::Call(project_id.to_string(), node, source_projects.to_vec()),
             HandlePayload::Call(node),
         )
     }
@@ -496,11 +511,13 @@ impl SnapshotState {
         project_id: &str,
         sig: BoundarySignature,
         call_node: Option<BoundaryNode>,
+        source_projects: &[String],
     ) -> String {
         self.alloc_interned_handle(
             "sig",
             project_id,
             HandleInternKey::Signature {
+                source_projects: source_projects.to_vec(),
                 project_id: project_id.to_string(),
                 sig,
                 call_node,
@@ -1482,7 +1499,18 @@ fn inherit_snapshot_caches(
         });
     let mut file_syntax_indices = FxHashMap::default();
     for (&fid, idx) in &prev.file_syntax_indices {
-        if is_reusable(fid, &idx.rel_file, idx.source_file_addr) {
+        // Syntax indices depend only on the AST, including for compiler libraries outside project sources.
+        if !recomputed_set.contains(idx.rel_file.as_str())
+            && !removed_set.contains(idx.rel_file.as_str())
+            && registry
+                .as_ref()
+                .and_then(|ids| ids.project(fid))
+                .is_some_and(|project| {
+                    new_programs
+                        .iter()
+                        .any(|p| p.config_name() == project && idx.belongs_to(*p))
+                })
+        {
             file_syntax_indices.insert(fid, Arc::clone(idx));
         }
     }

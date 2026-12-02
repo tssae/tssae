@@ -1425,7 +1425,7 @@ fn lookup_files_never_scans_background_files() {
     env.reset_counters();
     let (cleanup_outcome, cleanup_graph, cleanup_field_idx) = evaluate_instance_cleanup_on_ir(
         &[CleanupScopeSpec {
-            syntax: entry_use_conn_fn,
+            syntax: Ok(entry_use_conn_fn),
         }],
         &[CleanupTargetSpec {
             instance_key: proved_origin.instance_key,
@@ -2584,7 +2584,7 @@ fn pre_populated_global_caches_respect_lookup_files_scoping() {
     //    and MUST NOT prove bg_origin via bg_0.ts callers or field writes.
     let (cleanup_outcome, _, _) = evaluate_instance_cleanup_on_ir(
         &[CleanupScopeSpec {
-            syntax: entry_use_fn,
+            syntax: Ok(entry_use_fn),
         }],
         &[
             CleanupTargetSpec {

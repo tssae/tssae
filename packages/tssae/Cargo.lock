@@ -647,9 +647,9 @@ dependencies = [
 
 [[package]]
 name = "tsrs_diagnostics"
-version = "7.1.0-beta.tsrs4"
+version = "7.1.0-rc.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "422f77c52bec8730dd82849ba5dabdd660d78e5011217258ee2036262b25e83a"
+checksum = "02e675d8b0c08882f66103c68f66a02dbc5ff5fd8dcb09a58f53c8ec72ec42f8"
 dependencies = [
  "rustc-hash",
 ]
